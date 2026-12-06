@@ -22,6 +22,7 @@ jobs:
         with:
           node-version: 20
       - uses: oven-sh/setup-bun@v2
+      - run: npm install
       - uses: prisma/cloud-deploy-action@v1
         with:
           name: prisma-argo
