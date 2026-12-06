@@ -117,7 +117,7 @@ function watchTunnelHealth() {
           tunnelBadChecks++;
           console.log('[shim] tunnel health: ha=0 edge connections (bad check ' + tunnelBadChecks + '/2)');
         }
-        if (process.env.ARGO_DOMAIN) { try { const e2eRes = await fetch('https://' + process.env.ARGO_DOMAIN.trim() + '/', { signal: AbortSignal.timeout(8000) }); if (e2eRes.status === 1033) { tunnelBadChecks++; console.log('[shim] tunnel health: e2e probe got 1033 (bad check ' + tunnelBadChecks + '/2)'); } else { console.log('[shim] tunnel health: e2e probe got ' + e2eRes.status); } } catch (e) { console.log('[shim] tunnel health: e2e probe failed: ' + (e && e.message)); } } if (tunnelBadChecks >= 2) { {
+        if (process.env.ARGO_DOMAIN) { try { const e2eRes = await fetch('https://' + process.env.ARGO_DOMAIN.trim() + '/', { signal: AbortSignal.timeout(8000) }); if (e2eRes.status === 1033) { tunnelBadChecks++; console.log('[shim] tunnel health: e2e probe got 1033 (bad check ' + tunnelBadChecks + '/2)'); } else { console.log('[shim] tunnel health: e2e probe got ' + e2eRes.status); } } catch (e) { console.log('[shim] tunnel health: e2e probe failed: ' + (e && e.message)); } } if (tunnelBadChecks >= 2) {
           tunnelBadChecks = 0;
           console.log('[shim] tunnel has no usable edge connection, killing stuck cloudflared so it restarts');
           try { bot.kill('SIGTERM'); } catch (e) {}
