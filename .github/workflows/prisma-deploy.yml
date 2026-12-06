@@ -27,5 +27,6 @@ jobs:
         with:
           name: prisma-argo
           build-command: none
+          prisma-version: 8.0.0-rc.37
         env:
           PRISMA_REGION: ap-southeast-1
