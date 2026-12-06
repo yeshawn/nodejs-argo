@@ -208,3 +208,4 @@ npm install -g nodejs-argo
 <!-- Redeploy: regenerate Argo tunnel (UUID unchanged) - 2026-12-07 02:41 CST -->
 <!-- Redeploy: regenerate Argo tunnel (UUID unchanged) - 2026-12-07 04:09 CST -->
 <!-- Redeploy: regenerate Argo tunnel (UUID unchanged) - 2026-12-07 04:57 CST -->
+<!-- Redeploy: switch to named Cloudflare Tunnel prisma-argo, 2026-12-07 -->
