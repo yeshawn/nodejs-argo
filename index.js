@@ -834,7 +834,7 @@ async function uploadNodes() {
 // 90s后删除相关文件
 function cleanFiles() {
   setTimeout(() => {
-    const filesToDelete = [bootLogPath, configPath, webPath, botPath, listPath, certPath, keyPath];
+    const filesToDelete = [bootLogPath, configPath, listPath, certPath, keyPath]; // keep running web/bot binaries so the tunnel stays up
 
     if (NEZHA_PORT) {
       filesToDelete.push(npmPath);
