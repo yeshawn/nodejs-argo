@@ -44,14 +44,16 @@ function watchBootLog() {
 // platform kill) nothing restarts it, so the named tunnel stays down until the
 // deployment is redeployed. Remember the spawn command and restart it
 // automatically, with backoff and a cap on rapid crash loops. A health check
-// below also restarts it when it is alive but has no edge connections.
+// below also restarts it when it has no usable edge connection. The check logs
+// every run and treats an unreachable metrics endpoint, a missing connections
+// metric, or zero connections as a bad check; two bad checks in a row kill the
+// stuck child so the exit handler restarts it. Nothing here silently returns.
 let tunnelCmd = null;
 let tunnelStartedAt = 0;
 let tunnelQuickExits = 0;
 let tunnelRestartTimer = null;
 let tunnelHealthStarted = false;
-let tunnelZeroChecks = 0;
-let tunnelLastMetricsWarn = 0;
+let tunnelBadChecks = 0;
 
 function scheduleTunnelRestart() {
   if (!tunnelCmd || tunnelRestartTimer) return;
@@ -72,36 +74,57 @@ function watchTunnelHealth() {
   setInterval(() => {
     (async () => {
       try {
-        if (typeof fetch !== 'function') return;
-        const bot = globalThis.__botChild;
-        if (!bot || bot.exitCode !== null || bot.signalCode) return; // exit handler restarts it
-        if (Date.now() - tunnelStartedAt < 90000) { tunnelZeroChecks = 0; return; } // startup grace
-        const res = await fetch('http://127.0.0.1:20241/metrics', { signal: AbortSignal.timeout(3000) });
-        const text = await res.text();
-        let haConns = null;
-        for (const line of text.split('\n')) {
-          if (line.indexOf('cloudflared_tunnel_ha_connections') === 0) {
-            const num = parseInt(line.split(' ').filter(Boolean).pop(), 10);
-            if (!Number.isNaN(num)) haConns = num;
-            break;
-          }
+        if (typeof fetch !== 'function') {
+          console.log('[shim] tunnel health: fetch is not available, cannot check tunnel');
+          return;
         }
-        if (haConns === null) return; // metric not present: cannot judge, do not act
-        if (haConns > 0) { tunnelZeroChecks = 0; return; }
-        tunnelZeroChecks++;
-        console.log('[shim] tunnel health: 0 edge connections (check ' + tunnelZeroChecks + '/2)');
-        if (tunnelZeroChecks >= 2) {
-          tunnelZeroChecks = 0;
-          console.log('[shim] tunnel has no edge connections, killing stuck cloudflared so it restarts');
+        const bot = globalThis.__botChild;
+        if (!bot || bot.exitCode !== null || bot.signalCode) {
+          console.log('[shim] tunnel health: bot child is gone, ensuring a restart is scheduled');
+          scheduleTunnelRestart();
+          return;
+        }
+        if (Date.now() - tunnelStartedAt < 90000) {
+          tunnelBadChecks = 0;
+          console.log('[shim] tunnel health: startup grace, skipping check');
+          return;
+        }
+        let haConns = null;
+        let fetchError = null;
+        try {
+          const res = await fetch('http://127.0.0.1:20241/metrics', { signal: AbortSignal.timeout(3000) });
+          const text = await res.text();
+          for (const line of text.split('\n')) {
+            if (line.indexOf('cloudflared_tunnel_ha_connections') === 0) {
+              const num = parseInt(line.split(' ').filter(Boolean).pop(), 10);
+              if (!Number.isNaN(num)) haConns = num;
+              break;
+            }
+          }
+        } catch (e) {
+          fetchError = e;
+        }
+        if (fetchError) {
+          tunnelBadChecks++;
+          console.log('[shim] tunnel health: metrics unreachable: ' + (fetchError && fetchError.message) + ' (bad check ' + tunnelBadChecks + '/2)');
+        } else if (haConns === null) {
+          tunnelBadChecks++;
+          console.log('[shim] tunnel health: ha_connections metric missing (bad check ' + tunnelBadChecks + '/2)');
+        } else if (haConns > 0) {
+          tunnelBadChecks = 0;
+          console.log('[shim] tunnel health: ha=' + haConns + ' edge connections (ok)');
+        } else {
+          tunnelBadChecks++;
+          console.log('[shim] tunnel health: ha=0 edge connections (bad check ' + tunnelBadChecks + '/2)');
+        }
+        if (tunnelBadChecks >= 2) {
+          tunnelBadChecks = 0;
+          console.log('[shim] tunnel has no usable edge connection, killing stuck cloudflared so it restarts');
           try { bot.kill('SIGTERM'); } catch (e) {}
           setTimeout(() => { try { if (bot.exitCode === null && !bot.signalCode) bot.kill('SIGKILL'); } catch (e) {} }, 5000);
         }
       } catch (e) {
-        const now = Date.now();
-        if (now - tunnelLastMetricsWarn > 60000) {
-          tunnelLastMetricsWarn = now;
-          console.log('[shim] tunnel health check failed: ' + (e && e.message));
-        }
+        console.log('[shim] tunnel health check error: ' + (e && e.message));
       }
     })();
   }, 30000);
