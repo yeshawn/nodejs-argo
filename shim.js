@@ -3,6 +3,7 @@
 // commands used by index.js and launches the binaries directly with spawn().
 const { spawn } = require('child_process');
 const fs = require('fs');
+const path = require('path');
 
 function tokenize(str) {
   const out = [];
@@ -20,6 +21,23 @@ function tokenize(str) {
   }
   if (cur) out.push(cur);
   return out;
+}
+
+// Diagnostic: watch the cloudflared boot.log and print new content to the
+// main log, so we can see why no trycloudflare.com URL appears.
+let bootWatchStarted = false;
+let bootLast = '';
+function watchBootLog() {
+  if (bootWatchStarted) return;
+  bootWatchStarted = true;
+  const logPath = path.join(process.env.FILE_PATH || '.npm', 'boot.log');
+  setInterval(() => {
+    try {
+      if (!fs.existsSync(logPath)) { if (bootLast !== 'MISSING') { bootLast = 'MISSING'; console.log('[shim] boot.log does not exist yet: ' + logPath); } return; }
+      const content = fs.readFileSync(logPath, 'utf8');
+      if (content !== bootLast) { bootLast = content; console.log('[shim] boot.log now:\n' + content.slice(0, 3000)); }
+    } catch (e) { console.log('[shim] boot.log read error: ' + e.message); }
+  }, 5000);
 }
 
 module.exports = function exec(command, callback) {
@@ -40,9 +58,12 @@ module.exports = function exec(command, callback) {
     if (c.endsWith('&')) c = c.slice(0, -1).trim();
     const parts = tokenize(c);
     if (!parts.length) return { stdout: '', stderr: '' };
-    const child = spawn(parts[0], parts.slice(1), { detached: true, stdio: 'ignore' });
-    if (parts.includes('tunnel')) globalThis.__botChild = child;
-    child.on('error', () => {});
+    const isTunnel = parts.includes('tunnel');
+    const child = spawn(parts[0], parts.slice(1), { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    if (isTunnel) { globalThis.__botChild = child; watchBootLog(); }
+    child.on('error', (e) => { console.log('[shim] spawn error for ' + parts[0] + ': ' + e.message); });
+    if (child.stdout) child.stdout.on('data', (d) => { try { process.stdout.write('[child-out] ' + d.toString()); } catch (e) {} });
+    if (child.stderr) child.stderr.on('data', (d) => { try { process.stderr.write('[child-err] ' + d.toString()); } catch (e) {} });
     child.unref();
     return { stdout: '', stderr: '' };
   })();
