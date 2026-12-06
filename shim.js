@@ -40,6 +40,73 @@ function watchBootLog() {
   }, 5000);
 }
 
+// Tunnel watchdog: cloudflared runs as a detached child. If it exits (crash,
+// platform kill) nothing restarts it, so the named tunnel stays down until the
+// deployment is redeployed. Remember the spawn command and restart it
+// automatically, with backoff and a cap on rapid crash loops. A health check
+// below also restarts it when it is alive but has no edge connections.
+let tunnelCmd = null;
+let tunnelStartedAt = 0;
+let tunnelQuickExits = 0;
+let tunnelRestartTimer = null;
+let tunnelHealthStarted = false;
+let tunnelZeroChecks = 0;
+let tunnelLastMetricsWarn = 0;
+
+function scheduleTunnelRestart() {
+  if (!tunnelCmd || tunnelRestartTimer) return;
+  const delayMs = Math.min(5000 * (tunnelQuickExits + 1), 30000);
+  console.log('[shim] restarting tunnel in ' + delayMs + 'ms (quick exits: ' + tunnelQuickExits + ')');
+  tunnelRestartTimer = setTimeout(() => {
+    tunnelRestartTimer = null;
+    try {
+      const r = module.exports(tunnelCmd);
+      if (r && typeof r.catch === 'function') r.catch((e) => console.log('[shim] tunnel restart failed: ' + (e && e.message)));
+    } catch (e) { console.log('[shim] tunnel restart failed: ' + e.message); }
+  }, delayMs);
+}
+
+function watchTunnelHealth() {
+  if (tunnelHealthStarted) return;
+  tunnelHealthStarted = true;
+  setInterval(() => {
+    (async () => {
+      try {
+        if (typeof fetch !== 'function') return;
+        const bot = globalThis.__botChild;
+        if (!bot || bot.exitCode !== null || bot.signalCode) return; // exit handler restarts it
+        if (Date.now() - tunnelStartedAt < 90000) { tunnelZeroChecks = 0; return; } // startup grace
+        const res = await fetch('http://127.0.0.1:20241/metrics', { signal: AbortSignal.timeout(3000) });
+        const text = await res.text();
+        let haConns = null;
+        for (const line of text.split('\n')) {
+          if (line.indexOf('cloudflared_tunnel_ha_connections') === 0) {
+            const num = parseInt(line.split(' ').filter(Boolean).pop(), 10);
+            if (!Number.isNaN(num)) haConns = num;
+            break;
+          }
+        }
+        if (haConns === null) return; // metric not present: cannot judge, do not act
+        if (haConns > 0) { tunnelZeroChecks = 0; return; }
+        tunnelZeroChecks++;
+        console.log('[shim] tunnel health: 0 edge connections (check ' + tunnelZeroChecks + '/2)');
+        if (tunnelZeroChecks >= 2) {
+          tunnelZeroChecks = 0;
+          console.log('[shim] tunnel has no edge connections, killing stuck cloudflared so it restarts');
+          try { bot.kill('SIGTERM'); } catch (e) {}
+          setTimeout(() => { try { if (bot.exitCode === null && !bot.signalCode) bot.kill('SIGKILL'); } catch (e) {} }, 5000);
+        }
+      } catch (e) {
+        const now = Date.now();
+        if (now - tunnelLastMetricsWarn > 60000) {
+          tunnelLastMetricsWarn = now;
+          console.log('[shim] tunnel health check failed: ' + (e && e.message));
+        }
+      }
+    })();
+  }, 30000);
+}
+
 module.exports = function exec(command, callback) {
   const cb = typeof callback === 'function' ? callback : null;
   const p = (async () => {
@@ -60,7 +127,24 @@ module.exports = function exec(command, callback) {
     if (!parts.length) return { stdout: '', stderr: '' };
     const isTunnel = parts.includes('tunnel');
     const child = spawn(parts[0], parts.slice(1), { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    if (isTunnel) { globalThis.__botChild = child; watchBootLog(); }
+    if (isTunnel) {
+      globalThis.__botChild = child;
+      tunnelCmd = cmd;
+      tunnelStartedAt = Date.now();
+      watchBootLog();
+      watchTunnelHealth();
+      child.on('exit', (code, signal) => {
+        const livedMs = Date.now() - tunnelStartedAt;
+        console.log('[shim] tunnel child exited code=' + code + ' signal=' + signal + ' livedMs=' + livedMs);
+        if (livedMs < 15000) tunnelQuickExits++;
+        else tunnelQuickExits = 0;
+        if (tunnelQuickExits >= 5) {
+          console.log('[shim] tunnel child exited too quickly 5 times in a row, not restarting automatically');
+          return;
+        }
+        scheduleTunnelRestart();
+      });
+    }
     child.on('error', (e) => { console.log('[shim] spawn error for ' + parts[0] + ': ' + e.message); });
     if (child.stdout) child.stdout.on('data', (d) => { try { process.stdout.write('[child-out] ' + d.toString()); } catch (e) {} });
     if (child.stderr) child.stderr.on('data', (d) => { try { process.stderr.write('[child-err] ' + d.toString()); } catch (e) {} });
