@@ -12,7 +12,7 @@
     "start": "node index.js"
   },
   "dependencies": {
-    "axios": "latest"
+    "axios": "^1.13.2"
   },
   "engines": {
     "node": ">=14"
