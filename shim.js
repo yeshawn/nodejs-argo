@@ -115,7 +115,7 @@ function watchTunnelHealth() {
         shimLog('[shim] tunnel health: startup grace, skipping check');
         return;
       }
-      let haConns = null;
+      let haConns = null; let haOk = false;
       let fetchError = null;
       try {
         const res = await fetch('http://127.0.0.1:20241/metrics', { signal: AbortSignal.timeout(3000) });
@@ -137,13 +137,13 @@ function watchTunnelHealth() {
         tunnelBadChecks++;
         shimLog('[shim] tunnel health: ha_connections metric missing (bad check ' + tunnelBadChecks + '/2)');
       } else if (haConns > 0) {
-        tunnelBadChecks = 0;
+        haOk = true;
         shimLog('[shim] tunnel health: ha=' + haConns + ' edge connections (ok)');
       } else {
         tunnelBadChecks++;
         shimLog('[shim] tunnel health: ha=0 edge connections (bad check ' + tunnelBadChecks + '/2)');
       }
-      if (process.env.ARGO_DOMAIN) { try { const e2eRes = await fetch('https://' + process.env.ARGO_DOMAIN.trim() + '/', { signal: AbortSignal.timeout(8000) }); if (e2eRes.status === 1033) { tunnelBadChecks++; shimLog('[shim] tunnel health: e2e probe got 1033 (bad check ' + tunnelBadChecks + '/2)'); } else { shimLog('[shim] tunnel health: e2e probe got ' + e2eRes.status); } } catch (e) { shimLog('[shim] tunnel health: e2e probe failed: ' + (e && e.message)); } } if (tunnelBadChecks >= 2) {
+      if (process.env.ARGO_DOMAIN) { try { const e2eRes = await fetch('https://' + process.env.ARGO_DOMAIN.trim() + '/', { signal: AbortSignal.timeout(8000) }); if (e2eRes.status < 200 || e2eRes.status >= 300) { tunnelBadChecks++; shimLog('[shim] tunnel health: e2e probe got ' + e2eRes.status + ' (bad check ' + tunnelBadChecks + '/2)'); } else { if (haOk) tunnelBadChecks = 0; shimLog('[shim] tunnel health: e2e probe got ' + e2eRes.status); } } catch (e) { tunnelBadChecks++; shimLog('[shim] tunnel health: e2e probe failed: ' + (e && e.message) + ' (bad check ' + tunnelBadChecks + '/2)'); } } if (tunnelBadChecks >= 2) {
         tunnelBadChecks = 0;
         shimLog('[shim] tunnel has no usable edge connection, killing stuck cloudflared so it restarts');
         try { bot.kill('SIGTERM'); } catch (e) {}
