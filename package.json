@@ -12,6 +12,7 @@
     "start": "node index.js"
   },
   "dependencies": {
+    "@prisma/compute": "0.1.0-beta.0",
     "axios": "^1.13.2"
   },
   "engines": {
