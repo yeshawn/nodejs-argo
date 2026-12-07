@@ -63,7 +63,33 @@ function watchBootLog() {
   }, 5000);
 }
 
-// Tunnel watchdog: cloudflared runs as a detached child. If it exits (crash,
+
+// Prisma Compute keep-awake: Prisma instances sleep with a memory snapshot when
+// idle, which kills cloudflared's connections. @prisma/compute's KeepAwakeGuard
+// prevents sleep while it is alive, so acquire exactly one guard at startup and
+// deliberately NEVER release it: hold it on globalThis so it cannot be GC'd.
+// The package is ESM-only while this file is CommonJS, so try require() first
+// (Node >= 22.12 / Bun can require ESM) and fall back to dynamic import().
+// Any failure only logs the unavailable line below; the app keeps working.
+function acquireKeepAwakeGuard(mod) {
+  try {
+    const Ctor = mod && (mod.KeepAwakeGuard || (mod.default && mod.default.KeepAwakeGuard));
+    if (typeof Ctor !== 'function') throw new Error('KeepAwakeGuard export not found');
+    // Never released on purpose: no .release() / [Symbol.dispose] call anywhere.
+    globalThis.__prismaKeepAwakeGuard = new Ctor();
+    shimLog('[shim] keep-awake guard acquired');
+  } catch (e) {
+    shimLog('[shim] keep-awake guard unavailable: ' + (e && e.message ? e.message : String(e)));
+  }
+}
+try {
+  acquireKeepAwakeGuard(require('@prisma/compute'));
+} catch (e) {
+  // ESM-only package (or missing package): retry once via dynamic import().
+  Promise.resolve().then(function () { return import('@prisma/compute'); }).then(acquireKeepAwakeGuard).catch(function (err) {
+    shimLog('[shim] keep-awake guard unavailable: ' + (err && err.message ? err.message : String(err)));
+  });
+}// Tunnel watchdog: cloudflared runs as a detached child. If it exits (crash,
 // platform kill) nothing restarts it, so the named tunnel stays down until the
 // deployment is redeployed. Remember the spawn command and restart it
 // automatically, with backoff and a cap on rapid crash loops. A health check
