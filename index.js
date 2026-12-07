@@ -935,7 +935,7 @@ startserver().catch(error => {
 });
 
 // 创建 http 服务器
-const server = http.createServer(async (req, res) => {
+/* 2026-12-07: Prisma Compute (Bun spark) stops setInterval timers after startup, so the shim watchdog's 30s loop may never fire. Hook the same health check into HTTP request handling: fire-and-forget on every request (throttled to once per 30s inside shim.js), never delays the response. */ function triggerRequestDrivenTunnelCheck() { try { const fn = (exec && typeof exec.requestDrivenTunnelCheck === 'function') ? exec.requestDrivenTunnelCheck : (typeof globalThis.__requestDrivenTunnelCheck === 'function' ? globalThis.__requestDrivenTunnelCheck : null); if (fn) fn(); } catch (e) {} } const server = http.createServer(async (req, res) => { triggerRequestDrivenTunnelCheck();
   const urlPath = req.url.split('?')[0];
 
   // 订阅路由
