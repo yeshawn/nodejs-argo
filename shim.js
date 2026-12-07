@@ -4,6 +4,29 @@
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const net = require('net');
+
+// Shim logs bypass console.log on purpose: index.js replaces console.log /
+// console.error with no-ops when SHOW_LOG is off, which would silently
+// swallow every [shim] diagnostic (including the watchdog). Writing to
+// process.stdout directly keeps shim diagnostics visible either way.
+function shimLog(msg) {
+  try { process.stdout.write(msg + '\n'); } catch (e) { try { console.log(msg); } catch (e2) {} }
+}
+
+// Startup diagnostic: is the local Xray listener on 127.0.0.1:8001 reachable
+// from inside this sandbox? Logs exactly one line; never throws.
+function probeLocalPort(port) {
+  let done = false;
+  const finish = (line) => { if (done) return; done = true; shimLog(line); };
+  try {
+    const sock = net.connect({ host: '127.0.0.1', port: port });
+    sock.setTimeout(2000);
+    sock.once('connect', () => { finish('[shim] 8001 connect test: OK (127.0.0.1:8001 reachable)'); try { sock.end(); } catch (e) {} });
+    sock.once('timeout', () => { finish('[shim] 8001 connect test: FAILED (127.0.0.1:8001 timeout after 2000ms)'); try { sock.destroy(); } catch (e) {} });
+    sock.once('error', (e) => { finish('[shim] 8001 connect test: FAILED (127.0.0.1:8001 ' + (e && e.code ? e.code : 'error') + ': ' + (e && e.message ? e.message : 'unknown') + ')'); });
+  } catch (e) { finish('[shim] 8001 connect test: FAILED (probe error: ' + (e && e.message ? e.message : 'unknown') + ')'); }
+}
 
 function tokenize(str) {
   const out = [];
@@ -54,80 +77,84 @@ let tunnelQuickExits = 0;
 let tunnelRestartTimer = null;
 let tunnelHealthStarted = false;
 let tunnelBadChecks = 0;
-
 function scheduleTunnelRestart() {
   if (!tunnelCmd || tunnelRestartTimer) return;
   const delayMs = Math.min(5000 * (tunnelQuickExits + 1), 30000);
-  console.log('[shim] restarting tunnel in ' + delayMs + 'ms (quick exits: ' + tunnelQuickExits + ')');
+  shimLog('[shim] restarting tunnel in ' + delayMs + 'ms (quick exits: ' + tunnelQuickExits + ')');
   tunnelRestartTimer = setTimeout(() => {
     tunnelRestartTimer = null;
     try {
       const r = module.exports(tunnelCmd);
-      if (r && typeof r.catch === 'function') r.catch((e) => console.log('[shim] tunnel restart failed: ' + (e && e.message)));
-    } catch (e) { console.log('[shim] tunnel restart failed: ' + e.message); }
+      if (r && typeof r.catch === 'function') r.catch((e) => shimLog('[shim] tunnel restart failed: ' + (e && e.message)));
+    } catch (e) { shimLog('[shim] tunnel restart failed: ' + e.message); }
   }, delayMs);
 }
 
+// 2026-12-07: the watchdog used to log only from inside its 30s interval,
+// so a timer that never fires meant total silence. It now logs synchronously
+// when it starts, runs its first check immediately, and logs via shimLog
+// (direct stdout) instead of console.log.
 function watchTunnelHealth() {
   if (tunnelHealthStarted) return;
   tunnelHealthStarted = true;
-  setInterval(() => {
-    (async () => {
+  shimLog('[shim] watchdog started (tunnel health interval 30s, startup grace 90s)');
+  async function checkTunnelHealth() {
+    try {
+      if (typeof fetch !== 'function') {
+        shimLog('[shim] tunnel health: fetch is not available, cannot check tunnel');
+        return;
+      }
+      const bot = globalThis.__botChild;
+      if (!bot || bot.exitCode !== null || bot.signalCode) {
+        shimLog('[shim] tunnel health: bot child is gone, ensuring a restart is scheduled');
+        scheduleTunnelRestart();
+        return;
+      }
+      if (Date.now() - tunnelStartedAt < 90000) {
+        tunnelBadChecks = 0;
+        shimLog('[shim] tunnel health: startup grace, skipping check');
+        return;
+      }
+      let haConns = null;
+      let fetchError = null;
       try {
-        if (typeof fetch !== 'function') {
-          console.log('[shim] tunnel health: fetch is not available, cannot check tunnel');
-          return;
-        }
-        const bot = globalThis.__botChild;
-        if (!bot || bot.exitCode !== null || bot.signalCode) {
-          console.log('[shim] tunnel health: bot child is gone, ensuring a restart is scheduled');
-          scheduleTunnelRestart();
-          return;
-        }
-        if (Date.now() - tunnelStartedAt < 90000) {
-          tunnelBadChecks = 0;
-          console.log('[shim] tunnel health: startup grace, skipping check');
-          return;
-        }
-        let haConns = null;
-        let fetchError = null;
-        try {
-          const res = await fetch('http://127.0.0.1:20241/metrics', { signal: AbortSignal.timeout(3000) });
-          const text = await res.text();
-          for (const line of text.split('\n')) {
-            if (line.indexOf('cloudflared_tunnel_ha_connections') === 0) {
-              const num = parseInt(line.split(' ').filter(Boolean).pop(), 10);
-              if (!Number.isNaN(num)) haConns = num;
-              break;
-            }
+        const res = await fetch('http://127.0.0.1:20241/metrics', { signal: AbortSignal.timeout(3000) });
+        const text = await res.text();
+        for (const line of text.split('\n')) {
+          if (line.indexOf('cloudflared_tunnel_ha_connections') === 0) {
+            const num = parseInt(line.split(' ').filter(Boolean).pop(), 10);
+            if (!Number.isNaN(num)) haConns = num;
+            break;
           }
-        } catch (e) {
-          fetchError = e;
-        }
-        if (fetchError) {
-          tunnelBadChecks++;
-          console.log('[shim] tunnel health: metrics unreachable: ' + (fetchError && fetchError.message) + ' (bad check ' + tunnelBadChecks + '/2)');
-        } else if (haConns === null) {
-          tunnelBadChecks++;
-          console.log('[shim] tunnel health: ha_connections metric missing (bad check ' + tunnelBadChecks + '/2)');
-        } else if (haConns > 0) {
-          tunnelBadChecks = 0;
-          console.log('[shim] tunnel health: ha=' + haConns + ' edge connections (ok)');
-        } else {
-          tunnelBadChecks++;
-          console.log('[shim] tunnel health: ha=0 edge connections (bad check ' + tunnelBadChecks + '/2)');
-        }
-        if (process.env.ARGO_DOMAIN) { try { const e2eRes = await fetch('https://' + process.env.ARGO_DOMAIN.trim() + '/', { signal: AbortSignal.timeout(8000) }); if (e2eRes.status === 1033) { tunnelBadChecks++; console.log('[shim] tunnel health: e2e probe got 1033 (bad check ' + tunnelBadChecks + '/2)'); } else { console.log('[shim] tunnel health: e2e probe got ' + e2eRes.status); } } catch (e) { console.log('[shim] tunnel health: e2e probe failed: ' + (e && e.message)); } } if (tunnelBadChecks >= 2) {
-          tunnelBadChecks = 0;
-          console.log('[shim] tunnel has no usable edge connection, killing stuck cloudflared so it restarts');
-          try { bot.kill('SIGTERM'); } catch (e) {}
-          setTimeout(() => { try { if (bot.exitCode === null && !bot.signalCode) bot.kill('SIGKILL'); } catch (e) {} }, 5000);
         }
       } catch (e) {
-        console.log('[shim] tunnel health check error: ' + (e && e.message));
+        fetchError = e;
       }
-    })();
-  }, 30000);
+      if (fetchError) {
+        tunnelBadChecks++;
+        shimLog('[shim] tunnel health: metrics unreachable: ' + (fetchError && fetchError.message) + ' (bad check ' + tunnelBadChecks + '/2)');
+      } else if (haConns === null) {
+        tunnelBadChecks++;
+        shimLog('[shim] tunnel health: ha_connections metric missing (bad check ' + tunnelBadChecks + '/2)');
+      } else if (haConns > 0) {
+        tunnelBadChecks = 0;
+        shimLog('[shim] tunnel health: ha=' + haConns + ' edge connections (ok)');
+      } else {
+        tunnelBadChecks++;
+        shimLog('[shim] tunnel health: ha=0 edge connections (bad check ' + tunnelBadChecks + '/2)');
+      }
+      if (process.env.ARGO_DOMAIN) { try { const e2eRes = await fetch('https://' + process.env.ARGO_DOMAIN.trim() + '/', { signal: AbortSignal.timeout(8000) }); if (e2eRes.status === 1033) { tunnelBadChecks++; shimLog('[shim] tunnel health: e2e probe got 1033 (bad check ' + tunnelBadChecks + '/2)'); } else { shimLog('[shim] tunnel health: e2e probe got ' + e2eRes.status); } } catch (e) { shimLog('[shim] tunnel health: e2e probe failed: ' + (e && e.message)); } } if (tunnelBadChecks >= 2) {
+        tunnelBadChecks = 0;
+        shimLog('[shim] tunnel has no usable edge connection, killing stuck cloudflared so it restarts');
+        try { bot.kill('SIGTERM'); } catch (e) {}
+        setTimeout(() => { try { if (bot.exitCode === null && !bot.signalCode) bot.kill('SIGKILL'); } catch (e) {} }, 5000);
+      }
+    } catch (e) {
+      shimLog('[shim] tunnel health check error: ' + (e && e.message));
+    }
+  }
+  globalThis.__tunnelHealthTimer = setInterval(checkTunnelHealth, 30000);
+  checkTunnelHealth();
 }
 
 module.exports = function exec(command, callback) {
@@ -135,7 +162,7 @@ module.exports = function exec(command, callback) {
   const p = (async () => {
     const cmd = String(command).trim();
     if (/^(rm|del)\b/.test(cmd)) {
-      const parts = tokenize(cmd).slice(1).filter((f) => !f.startsWith('-') && f !== '/dev/null' && f !== 'nul' && f !== '2>&1' && f !== '>');
+      const parts = tokenize(cmd).slice(1).filter((f) => !f.startsWith('-') && f !== '/dev/null' && f !== 'nul' && f !== '>2>&1' && f !== '>');
       for (const f of parts) { try { fs.rmSync(f, { force: true, recursive: true }); } catch (e) {} }
       return { stdout: '', stderr: '' };
     }
@@ -156,13 +183,15 @@ module.exports = function exec(command, callback) {
       tunnelStartedAt = Date.now();
       watchBootLog();
       watchTunnelHealth();
+      shimLog('[shim] tunnel exec detected: watchers started');
+      probeLocalPort(8001);
       child.on('exit', (code, signal) => {
         const livedMs = Date.now() - tunnelStartedAt;
-        console.log('[shim] tunnel child exited code=' + code + ' signal=' + signal + ' livedMs=' + livedMs);
+        shimLog('[shim] tunnel child exited code=' + code + ' signal=' + signal + ' livedMs=' + livedMs);
         if (livedMs < 15000) tunnelQuickExits++;
         else tunnelQuickExits = 0;
         if (tunnelQuickExits >= 5) {
-          console.log('[shim] tunnel child exited too quickly 5 times in a row, not restarting automatically');
+          shimLog('[shim] tunnel child exited too quickly 5 times in a row, not restarting automatically');
           return;
         }
         scheduleTunnelRestart();
