@@ -72,10 +72,10 @@ const npmName = 'nezha-agent';
 const webName = 'xray';
 const botName = 'cloudflared';
 const phpName = 'nezha-agent-v1';
-let npmPath = path.join(FILE_PATH, npmName);
-let phpPath = path.join(FILE_PATH, phpName);
-let webPath = path.join(FILE_PATH, webName);
-let botPath = path.join(FILE_PATH, botName);
+let npmPath = fs.existsSync(path.join(__dirname, 'bin', npmName)) ? path.join(__dirname, 'bin', npmName) : path.join(FILE_PATH, npmName);
+let phpPath = fs.existsSync(path.join(__dirname, 'bin', phpName)) ? path.join(__dirname, 'bin', phpName) : path.join(FILE_PATH, phpName);
+let webPath = fs.existsSync(path.join(__dirname, 'bin', webName)) ? path.join(__dirname, 'bin', webName) : path.join(FILE_PATH, webName);
+let botPath = fs.existsSync(path.join(__dirname, 'bin', botName)) ? path.join(__dirname, 'bin', botName) : path.join(FILE_PATH, botName);
 let subPath = path.join(FILE_PATH, 'sub.txt');
 let listPath = path.join(FILE_PATH, 'list.txt');
 let bootLogPath = path.join(FILE_PATH, 'boot.log');
@@ -404,9 +404,9 @@ function downloadFile(fileName, fileUrl, callback) {
 // 下载并运行依赖文件
 async function downloadFilesAndRun() {
   const architecture = getSystemArchitecture();
-  const filesToDownload = getFilesForArchitecture(architecture);
+  const allFiles = getFilesForArchitecture(architecture); const filesToDownload = allFiles.filter(fileInfo => !fs.existsSync(fileInfo.fileName));
 
-  if (filesToDownload.length === 0) {
+  if (allFiles.length === 0) {
     console.log(`Can't find a file for the current architecture`);
     return;
   }
