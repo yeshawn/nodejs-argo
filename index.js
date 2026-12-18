@@ -642,7 +642,7 @@ async function extractDomains() {
         await generateLinks(argoDomain);
       } else {
         console.log('ArgoDomain not found, re-running bot to obtain ArgoDomain');
-        fs.unlinkSync(path.join(FILE_PATH, 'boot.log'));
+        fs.rmSync(path.join(FILE_PATH, 'boot.log'), { force: true });
         async function killBotProcess() {
           try {
             if (process.platform === 'win32') {
