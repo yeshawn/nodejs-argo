@@ -8,6 +8,8 @@ const net = require('net');
 const https = require('https');
 // HOSTINGER_MODE: 沙箱隔离进程间 loopback TCP, 健康检查改走外部 WS 探测, 域名变化触发订阅重生成
 const HOSTINGER_MODE = ['1', 'true', 'yes'].includes((process.env.HOSTINGER_MODE || '').toLowerCase());
+// DIRECT_WS: 无 cloudflared, 看门狗改为监控 xray 子进程 (退出重启 + 周期性 WS 升级探针)
+const DIRECT_WS = ['1', 'true', 'yes'].includes((process.env.DIRECT_WS || '').toLowerCase());
 
 // Shim logs bypass console.log on purpose: index.js replaces console.log /
 // console.error with no-ops when SHOW_LOG is off, which would silently
@@ -24,9 +26,11 @@ function probeLocalPort(port) {
   let done = false;
   const finish = (line) => { if (done) return; done = true; shimLog(line); };
   if (HOSTINGER_MODE) {
-    // 与 index.js 同一短路径规则 (/tmp/na-<UUID前8位>-x.sock): 应用目录绝对路径超 AF_UNIX 108 字节上限
+    // 与 index.js 同一短路径规则: 探针打 vless WS 入站 socket (/tmp/na-<UUID前8位>-v.sock),
+    // 应用目录绝对路径超 AF_UNIX 108 字节上限。第四轮起 xray 不再有主 fallback 入站,
+    // WS 入站 socket 可达即证明 xray 存活且 UDS 链路通。
     const sockTag = String(process.env.UUID || 'e39c0a4d-60e7-48c3-899e-b531389d7dae').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'na';
-    const sockPath = `/tmp/na-${sockTag}-x.sock`;
+    const sockPath = `/tmp/na-${sockTag}-v.sock`;
     try {
       const usock = net.connect({ path: sockPath });
       usock.setTimeout(2000);
@@ -133,6 +137,123 @@ function scheduleTunnelRestart() {
   }, delayMs);
 }
 
+// DIRECT_WS watchdog: no cloudflared to monitor. Track the xray child
+// instead: restart it when it exits (backoff, rapid-exit cap like the tunnel
+// watchdog), and every 30s probe 127.0.0.1:8001 with a real WS upgrade
+// request (101 = healthy). Probe failures are only logged; after 3
+// consecutive failures the xray child is killed so the exit handler restarts
+// it (a hung-but-alive xray would otherwise never recover). The Node process
+// itself is never killed by probe failures.
+let xrayCmd = null;
+let xrayStartedAt = 0;
+let xrayQuickExits = 0;
+let xrayRestartTimer = null;
+let xrayHealthStarted = false;
+let xrayBadChecks = 0;
+let xrayProbeInFlight = false;
+function scheduleXrayRestart() {
+  if (!xrayCmd || xrayRestartTimer) return;
+  const delayMs = Math.min(5000 * (xrayQuickExits + 1), 30000);
+  shimLog('[shim] restarting xray in ' + delayMs + 'ms (quick exits: ' + xrayQuickExits + ')');
+  xrayRestartTimer = setTimeout(() => {
+    xrayRestartTimer = null;
+    try {
+      const r = module.exports(xrayCmd);
+      if (r && typeof r.catch === 'function') r.catch((e) => shimLog('[shim] xray restart failed: ' + (e && e.message)));
+    } catch (e) { shimLog('[shim] xray restart failed: ' + e.message); }
+  }, delayMs);
+}
+function probeXrayWs() {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok, why) => { if (settled) return; settled = true; resolve({ ok: ok, why: why }); };
+    let req;
+    try {
+      const http = require('http');
+      req = http.request({
+        host: '127.0.0.1',
+        port: Number(process.env.ARGO_PORT) || 8001,
+        path: '/vless-argo?ed=2560',
+        method: 'GET',
+        headers: {
+          'Connection': 'Upgrade',
+          'Upgrade': 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        },
+        timeout: 5000,
+      });
+      req.once('upgrade', (res, socket) => { try { socket.destroy(); } catch (e) {} done(true, 'ws 101'); });
+      req.once('response', (res) => { try { res.resume(); } catch (e) {} done(false, 'http ' + res.statusCode); });
+      req.once('timeout', () => { try { req.destroy(); } catch (e) {} done(false, 'timeout'); });
+      req.once('error', (e) => done(false, (e && (e.code || e.message)) || 'error'));
+      req.end();
+    } catch (e) { done(false, (e && e.message) || 'error'); }
+  });
+}
+async function checkXrayHealth() {
+  try {
+    const child = globalThis.__xrayChild;
+    if (!child || child.exitCode !== null || child.signalCode) {
+      shimLog('[shim] direct health: xray child is gone, ensuring a restart is scheduled');
+      scheduleXrayRestart();
+      return;
+    }
+    if (Date.now() - xrayStartedAt < 30000) {
+      xrayBadChecks = 0;
+      shimLog('[shim] direct health: startup grace, skipping probe');
+      return;
+    }
+    if (xrayProbeInFlight) {
+      shimLog('[shim] direct health: previous probe still in flight, skipping');
+      return;
+    }
+    xrayProbeInFlight = true;
+    let probe;
+    try { probe = await probeXrayWs(); } finally { xrayProbeInFlight = false; }
+    if (probe.ok) {
+      xrayBadChecks = 0;
+      shimLog('[shim] direct health: xray ws probe ok (' + probe.why + ')');
+      return;
+    }
+    xrayBadChecks++;
+    shimLog('[shim] direct health: xray ws probe failed: ' + probe.why + ' (bad check ' + xrayBadChecks + '/3)');
+    if (xrayBadChecks >= 3) {
+      xrayBadChecks = 0;
+      shimLog('[shim] direct health: xray unresponsive 3 checks in a row, killing xray child so it restarts');
+      try { child.kill('SIGTERM'); } catch (e) {}
+      setTimeout(() => { try { if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL'); } catch (e) {} }, 5000);
+    }
+  } catch (e) {
+    shimLog('[shim] direct health check error: ' + (e && e.message));
+  }
+}
+function watchXrayHealth() {
+  if (xrayHealthStarted) return;
+  xrayHealthStarted = true;
+  shimLog('[shim] direct watchdog started (xray health interval 30s, startup grace 30s)');
+  // 请求驱动自检: 无 tunnel exec 时 watchTunnelHealth 里的 requestDrivenTunnelCheck
+  // 不会注册, 这里为 DIRECT_WS 单独注册同名入口 (30s 节流, fire-and-forget)
+  let lastDirectCheckAt = 0;
+  let directCheckRunning = false;
+  function requestDrivenDirectCheck() {
+    try {
+      const now = Date.now();
+      if (now - lastDirectCheckAt < 30000) return false;
+      if (directCheckRunning) return false;
+      lastDirectCheckAt = now;
+      directCheckRunning = true;
+      shimLog('[shim] request-driven direct health check');
+      Promise.resolve().then(() => checkXrayHealth()).catch((e) => shimLog('[shim] request-driven direct health check error: ' + (e && e.message))).finally(() => { directCheckRunning = false; });
+      return true;
+    } catch (e) { shimLog('[shim] request-driven direct health check error: ' + (e && e.message)); return false; }
+  }
+  globalThis.__requestDrivenTunnelCheck = requestDrivenDirectCheck;
+  module.exports.requestDrivenTunnelCheck = requestDrivenDirectCheck;
+  globalThis.__xrayHealthTimer = setInterval(checkXrayHealth, 30000);
+  checkXrayHealth();
+}
+
 // HOSTINGER_MODE helpers: the sandbox blocks cross-process loopback TCP, so
 // the metrics endpoint on 127.0.0.1:20241 is unreachable and the metrics-based
 // check below would restart cloudflared forever. Instead: track the quick
@@ -153,6 +274,29 @@ function readTunnelDomain() {
     const last = matches[matches.length - 1].match(/https?:\/\/([^ ]*trycloudflare\.com)/);
     return last ? last[1] : '';
   } catch (e) { return ''; }
+}
+// 最近一次 cloudflared 成功注册边缘连接的时间 (ms epoch, 无则 0)。源站类失败
+// (502/EOF) 时杀 cloudflared 无用且造成域名 churn; 隧道连接本身近期注册成功说明
+// cloudflared 与边缘链路健康, 故障在源站侧, 看门狗只记录不杀。仅当长时间无
+// Registered (隧道连接真断) 才重启。
+function lastRegisteredAt() {
+  try {
+    const logPath = path.join(process.env.FILE_PATH || '.npm', 'boot.log');
+    if (!fs.existsSync(logPath)) return 0;
+    const content = fs.readFileSync(logPath, 'utf8');
+    let last = 0;
+    const re = /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)[^\n]*Registered tunnel connection/g;
+    let m;
+    while ((m = re.exec(content)) !== null) {
+      const t = Date.parse(m[1]);
+      if (t && t > last) last = t;
+    }
+    return last;
+  } catch (e) { return 0; }
+}
+function originFailureButTunnelRegistered() {
+  const reg = lastRegisteredAt();
+  return reg > 0 && (Date.now() - reg) < 5 * 60 * 1000;
 }
 function probeTunnelWs(domain) {
   return new Promise((resolve) => {
@@ -216,6 +360,11 @@ async function checkTunnelHealthHostinger(bot) {
     shimLog('[shim] tunnel health: external ws probe failed: ' + probe.why + ' (bad check ' + tunnelBadChecks + '/3)');
     if (tunnelBadChecks >= 3) {
       tunnelBadChecks = 0;
+      if (originFailureButTunnelRegistered()) {
+        // 隧道连接近期注册成功: 故障在源站侧 (502/EOF), 杀 cloudflared 无用且造成 churn, 只记录
+        shimLog('[shim] tunnel health: origin probe failing but tunnel registered within 5m, not killing cloudflared (origin-side failure)');
+        return;
+      }
       shimLog('[shim] tunnel unreachable from outside, killing stuck cloudflared so it restarts');
       try { bot.kill('SIGTERM'); } catch (e) {}
       setTimeout(() => { try { if (bot.exitCode === null && !bot.signalCode) bot.kill('SIGKILL'); } catch (e) {} }, 5000);
@@ -264,6 +413,10 @@ async function checkTunnelHealthHostinger(bot) {
   }
   if (tunnelBadChecks >= 3) {
     tunnelBadChecks = 0;
+    if (originFailureButTunnelRegistered()) {
+      shimLog('[shim] tunnel health: origin probe failing but tunnel registered within 5m, not killing cloudflared (origin-side failure)');
+      return;
+    }
     shimLog('[shim] tunnel unreachable from outside, killing stuck cloudflared so it restarts');
     try { bot.kill('SIGTERM'); } catch (e) {}
     setTimeout(() => { try { if (bot.exitCode === null && !bot.signalCode) bot.kill('SIGKILL'); } catch (e) {} }, 5000);
@@ -334,7 +487,7 @@ function watchTunnelHealth() {
       shimLog('[shim] tunnel health check error: ' + (e && e.message));
     }
   }
-  /* 2026-12-07: Prisma Compute (Bun spark) stops setInterval timers after startup, so the 30s loop below may never fire. Expose the same check for request-driven use: index.js calls this from the HTTP server on every request (fire-and-forget, never delays the response). Throttled to at most once every 30s; logs one line per request-driven check. The timer below is kept as a fallback. */ let lastRequestDrivenCheckAt = 0; let requestDrivenCheckRunning = false; function requestDrivenTunnelCheck() { try { const now = Date.now(); if (now - lastRequestDrivenCheckAt < 30000) return false; if (requestDrivenCheckRunning) return false; lastRequestDrivenCheckAt = now; requestDrivenCheckRunning = true; shimLog('[shim] request-driven tunnel health check'); Promise.resolve().then(() => checkTunnelHealth()).catch((e) => shimLog('[shim] request-driven tunnel health check error: ' + (e && e.message))).finally(() => { requestDrivenCheckRunning = false; }); return true; } catch (e) { shimLog('[shim] request-driven tunnel health check error: ' + (e && e.message)); return false; } } globalThis.__requestDrivenTunnelCheck = requestDrivenTunnelCheck; module.exports.requestDrivenTunnelCheck = requestDrivenTunnelCheck; globalThis.__tunnelHealthTimer = setInterval(checkTunnelHealth, 30000);
+  /* 2026-12-07: Prisma Compute (Bun spark) stops setInterval timers after startup, so the 30s loop below may never fire. Expose the same check for request-driven use: index.js calls this from the HTTP server on every request (fire-and-forget, never delays the response). Throttled to at most once every 30s; logs one line per request-driven check. The timer below is kept as a fallback. */ let lastRequestDrivenCheckAt = 0; let requestDrivenCheckRunning = false; function requestDrivenTunnelCheck() { try { const now = Date.now(); if (now - lastRequestDrivenCheckAt < 30000) return false; if (requestDrivenCheckRunning) return false; lastRequestDrivenCheckAt = now; requestDrivenCheckRunning = true; shimLog('[shim] request-driven tunnel health check'); Promise.resolve().then(() => (DIRECT_WS ? checkXrayHealth() : checkTunnelHealth())).catch((e) => shimLog('[shim] request-driven tunnel health check error: ' + (e && e.message))).finally(() => { requestDrivenCheckRunning = false; }); return true; } catch (e) { shimLog('[shim] request-driven tunnel health check error: ' + (e && e.message)); return false; } } globalThis.__requestDrivenTunnelCheck = requestDrivenTunnelCheck; module.exports.requestDrivenTunnelCheck = requestDrivenTunnelCheck; globalThis.__tunnelHealthTimer = setInterval(checkTunnelHealth, 30000);
   checkTunnelHealth();
 }
 
@@ -357,7 +510,28 @@ module.exports = function exec(command, callback) {
     const parts = tokenize(c);
     if (!parts.length) return { stdout: '', stderr: '' };
     const isTunnel = parts.includes('tunnel');
+    // DIRECT_WS: 识别 xray 子进程 (二进制名含 xray, 或 -c <...config.json>) 并挂 xray 看门狗
+    const isXray = DIRECT_WS && !isTunnel && (path.basename(parts[0]).toLowerCase().includes('xray') || (parts.includes('-c') && parts.some((p) => p.endsWith('config.json'))));
     const child = spawn(parts[0], parts.slice(1), { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    if (isXray) {
+      globalThis.__xrayChild = child;
+      xrayCmd = cmd;
+      xrayStartedAt = Date.now();
+      watchXrayHealth();
+      shimLog('[shim] xray exec detected: direct watchdog started');
+      probeLocalPort(Number(process.env.ARGO_PORT) || 8001);
+      child.on('exit', (code, signal) => {
+        const livedMs = Date.now() - xrayStartedAt;
+        shimLog('[shim] xray child exited code=' + code + ' signal=' + signal + ' livedMs=' + livedMs);
+        if (livedMs < 15000) xrayQuickExits++;
+        else xrayQuickExits = 0;
+        if (xrayQuickExits >= 5) {
+          shimLog('[shim] xray child exited too quickly 5 times in a row, not restarting automatically');
+          return;
+        }
+        scheduleXrayRestart();
+      });
+    }
     if (isTunnel) {
       globalThis.__botChild = child;
       tunnelCmd = cmd;

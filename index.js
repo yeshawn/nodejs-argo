@@ -32,6 +32,10 @@ const CHAT_ID = process.env.CHAT_ID || '';                  // Telegram chat_id 
 const BOT_TOKEN = process.env.BOT_TOKEN || '';              // Telegram bot_token 两个变量不全不推送节点到TG 
 const SHOW_LOG = !['false', 'disable', 'no'].includes((process.env.SHOW_LOG || 'true').toLowerCase()); // 是否显示日志输出，true/yes显示，false/disable/no屏蔽，默认显示
 const HOSTINGER_MODE = ['1', 'true', 'yes'].includes((process.env.HOSTINGER_MODE || '').toLowerCase()); // Hostinger Free 沙箱适配: 进程间 loopback TCP 被隔离时启用 Unix socket 源站 + 外部隧道健康检查, 默认关闭
+const DIRECT_WS = ['1', 'true', 'yes'].includes((process.env.DIRECT_WS || '').toLowerCase()); // DIRECT_WS 模式: 不用 cloudflared, Node 自身做 WS 入口代理到 xray 8001, 适配有公网 HTTPS 反代但出口封 7844 的平台 (如 Bot-Hosting), 默认关闭
+const DIRECT_DOMAIN = (process.env.DIRECT_DOMAIN || '').trim(); // DIRECT_WS 下节点 address/sni/host 用的公网域名 (平台 apps 域名); 留空则从入站请求 Host 头学习
+// DIRECT_WS 与 HOSTINGER_MODE 同时开启时 DIRECT_WS 优先: xray 走 TCP 8001 入站 (WS 代理目标), 不走 UDS 入站
+const USE_HOSTINGER_XRAY = HOSTINGER_MODE && !DIRECT_WS;
 
 // 控制日志输出
 if (!SHOW_LOG) {
@@ -96,15 +100,22 @@ function pickSockDir() {
 }
 const SOCK_DIR = HOSTINGER_MODE ? pickSockDir() : '';
 const SOCK_TAG = UUID.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'na';
-const XRAY_SOCK = `${SOCK_DIR}/na-${SOCK_TAG}-x.sock`;
-const VLESS_TCP_SOCK = `${SOCK_DIR}/na-${SOCK_TAG}-t.sock`;
+// 第四轮修复: 不再让 cloudflared 请求经过 xray 主入站的 fallback 分发。Hostinger 实测
+// cloudflared 转发的请求在 fallback 入站一律 EOF (本地 raw 转发可复现默认 fallback
+// 到 vless-tcp 的 EOF; WS 路径本地可通但经 cloudflared 仍 EOF, fallback 的首包窥探
+// 与 cloudflared 的源站请求形态不兼容)。改为 cloudflared ingress 按 path 直接路由:
+// /vless-argo -> VLESS_WS_SOCK, /vmess-argo -> VMESS_WS_SOCK, /trojan-argo ->
+// TROJAN_WS_SOCK, 其余 (/sub 等) -> NODE_SOCK (Node HTTP 服务的 UDS 监听)。
+const NODE_SOCK = `${SOCK_DIR}/na-${SOCK_TAG}-n.sock`;
 const VLESS_WS_SOCK = `${SOCK_DIR}/na-${SOCK_TAG}-v.sock`;
 const VMESS_WS_SOCK = `${SOCK_DIR}/na-${SOCK_TAG}-m.sock`;
 const TROJAN_WS_SOCK = `${SOCK_DIR}/na-${SOCK_TAG}-r.sock`;
-if (HOSTINGER_MODE) alwaysLog(`[hostinger] unix sockets in ${SOCK_DIR}: ${XRAY_SOCK} (${XRAY_SOCK.length} chars)`);
+if (HOSTINGER_MODE) alwaysLog(`[hostinger] unix sockets in ${SOCK_DIR}: node=${NODE_SOCK} vless=${VLESS_WS_SOCK} (${VLESS_WS_SOCK.length} chars)`);
 function cleanupStaleSockets() {
-  if (!HOSTINGER_MODE) return;
-  [XRAY_SOCK, VLESS_TCP_SOCK, VLESS_WS_SOCK, VMESS_WS_SOCK, TROJAN_WS_SOCK].forEach((p) => {
+  if (!USE_HOSTINGER_XRAY) return;
+  // NODE_SOCK 不在此清理: HTTP UDS 监听在模块加载时已建立 (自带 listen 前清理),
+  // 此处再删会把正在监听的 socket 文件 unlink 掉, 后续按路径 connect 全部 ENOENT。
+  [VLESS_WS_SOCK, VMESS_WS_SOCK, TROJAN_WS_SOCK].forEach((p) => {
     try { fs.rmSync(p, { force: true }); } catch (e) { /* 忽略 */ }
   });
 }
@@ -274,10 +285,11 @@ function getCertificateFingerprint(certPath) {
 async function generateConfig() {
   const config = {
     log: { access: '/dev/null', error: '/dev/null', loglevel: 'none' },
-    inbounds: HOSTINGER_MODE ? [
-      // HOSTINGER_MODE: 全部入站监听 Unix socket, fallback 目标同样走 socket, 不经过被沙箱隔离的 loopback TCP
-      { tag: 'vless-fallback-in', listen: XRAY_SOCK, port: 0, protocol: 'vless', settings: { clients: [{ id: UUID, flow: 'xtls-rprx-vision' }], decryption: 'none', fallbacks: [{ dest: VLESS_TCP_SOCK }, { path: "/vless-argo", dest: VLESS_WS_SOCK }, { path: "/vmess-argo", dest: VMESS_WS_SOCK }, { path: "/trojan-argo", dest: TROJAN_WS_SOCK }] }, streamSettings: { network: 'tcp' } },
-      { tag: 'vless-tcp-in', listen: VLESS_TCP_SOCK, port: 0, protocol: "vless", settings: { clients: [{ id: UUID }], decryption: "none" }, streamSettings: { network: "tcp", security: "none" } },
+    inbounds: USE_HOSTINGER_XRAY ? [
+      // HOSTINGER_MODE: 只保留三个 WS 协议入站, 各自监听 Unix socket; 路径分发由
+      // cloudflared ingress 按 path 路由 (见 argoType), 不再经过 xray fallback 首包窥探
+      // (Hostinger 实测 cloudflared 请求在 fallback 入站一律 EOF)。非 WS 路径由
+      // ingress 默认规则送到 Node HTTP 的 UDS 监听 (NODE_SOCK)。
       { tag: 'vless-ws-in', listen: VLESS_WS_SOCK, port: 0, protocol: "vless", settings: { clients: [{ id: UUID, level: 0 }], decryption: "none" }, streamSettings: { network: "ws", security: "none", wsSettings: { path: "/vless-argo" } }, sniffing: { enabled: true, destOverride: ["http", "tls", "quic"], metadataOnly: false } },
       { tag: 'vmess-ws-in', listen: VMESS_WS_SOCK, port: 0, protocol: "vmess", settings: { clients: [{ id: UUID, alterId: 0 }] }, streamSettings: { network: "ws", wsSettings: { path: "/vmess-argo" } }, sniffing: { enabled: true, destOverride: ["http", "tls", "quic"], metadataOnly: false } },
       { tag: 'trojan-ws-in', listen: TROJAN_WS_SOCK, port: 0, protocol: "trojan", settings: { clients: [{ password: UUID }] }, streamSettings: { network: "ws", security: "none", wsSettings: { path: "/trojan-argo" } }, sniffing: { enabled: true, destOverride: ["http", "tls", "quic"], metadataOnly: false } },
@@ -565,8 +577,11 @@ uuid: ${UUID}`;
     console.error(`web running error: ${error}`);
   }
 
-  // 运行cloudflared
-  if (fs.existsSync(botPath)) {
+  // 运行cloudflared (DIRECT_WS 下完全不用 cloudflared: 平台出口封 7844 时隧道无法注册,
+  // Node 自身做 WS 入口代理, 省内存且无域名 churn)
+  if (DIRECT_WS) {
+    alwaysLog('[direct] cloudflared skipped (DIRECT_WS mode)');
+  } else if (fs.existsSync(botPath)) {
     const args = buildCloudflaredArgs();
 
     try {
@@ -580,20 +595,23 @@ uuid: ${UUID}`;
   await new Promise((resolve) => setTimeout(resolve, 5000));
 }
 
-// cloudflared 启动参数; HOSTINGER_MODE 下源站必须走 xray 的 Unix socket, 并固定 http2
+// cloudflared 启动参数; HOSTINGER_MODE 下源站走 Unix socket, 并固定 http2
 // 协议 (该沙箱 UDP 7844 不通, auto 会先耗约 90 秒等 QUIC 超时再回退)。
-// 实测结论 (cloudflared 2026.10.3 源码 parseSingleOriginService + Hostinger 两轮实测):
+// 实测结论 (cloudflared 2026.10.3 源码 parseSingleOriginService + Hostinger 多轮实测):
 // 快速隧道没有任何 CLI 写法能让源站走 Unix socket —— --url 分支优先于 --unix-socket
 // (两者同给时 --unix-socket 被忽略, 仍拨 TCP 8001); --url unix:///... 的 scheme 不是
 // http/https/ws/wss, 会落入 TCPOverWS 按 TCP 拨号; --unix-socket 单独给会被快速隧道
 // 门控拒绝 ("need to explicitly pass the --url flag"); config ingress 无 tunnel ID
 // 也被拒。唯一可行路线是命名隧道 (本地管理 TunnelSecret 凭据) + config ingress
-// `service: unix:<XRAY_SOCK>` (validateIngress 对 unix: 前缀直接生成 unixSocketPath)。
+// unix service。第四轮起 ingress 按 path 路由到各协议 socket / Node socket,
+// 不再单点指向 xray fallback 入站 (cloudflared 请求在 fallback 入站一律 EOF)。
 function buildCloudflaredArgs() {
   if (ARGO_AUTH.match(/^[A-Z0-9a-z=]{120,}$/)) {
     // token (远程管理) 隧道的 ingress 在 Cloudflare 后台/API 配置, 本地 config 不生效;
-    // HOSTINGER_MODE 下必须在后台把该 hostname 的 service 设为 unix:<XRAY_SOCK>
-    if (HOSTINGER_MODE) alwaysLog(`[hostinger] token tunnel: set the public hostname service to unix:${XRAY_SOCK} in Cloudflare (dashboard/API), local ingress config is ignored for remotely-managed tunnels`);
+    // HOSTINGER_MODE 下必须在后台按 path 配置: /vless-argo -> unix:<VLESS_WS_SOCK>,
+    // /vmess-argo -> unix:<VMESS_WS_SOCK>, /trojan-argo -> unix:<TROJAN_WS_SOCK>,
+    // 其余 -> unix:<NODE_SOCK>
+    if (HOSTINGER_MODE) alwaysLog(`[hostinger] token tunnel: set ingress path services in Cloudflare (dashboard/API): /vless-argo -> unix:${VLESS_WS_SOCK}, /vmess-argo -> unix:${VMESS_WS_SOCK}, /trojan-argo -> unix:${TROJAN_WS_SOCK}, default -> unix:${NODE_SOCK}; local ingress config is ignored for remotely-managed tunnels`);
     return `tunnel --edge-ip-version auto --no-autoupdate --protocol ${HOSTINGER_MODE ? 'http2' : 'auto'} run --token ${ARGO_AUTH}`;
   } else if (ARGO_AUTH.match(/TunnelSecret/)) {
     // 本地管理命名隧道: ingress 由 argoType() 生成的 tunnel.yml 提供 (门控下 service 为 unix socket)
@@ -616,7 +634,8 @@ function getFilesForArchitecture(architecture) {
   const backupUrl = architecture === 'arm' ? 'https://arm64.ssss.nyc.mn' : 'https://amd64.ssss.nyc.mn';
   const baseFiles = [
     { fileName: webPath, fileUrls: [`${baseUrl}/web`, `${backupUrl}/web`] },
-    { fileName: botPath, fileUrls: [`${baseUrl}/bot`, `${backupUrl}/bot`] }
+    // DIRECT_WS 不用 cloudflared, 不下载 bot 二进制 (省启动时间与磁盘)
+    ...(DIRECT_WS ? [] : [{ fileName: botPath, fileUrls: [`${baseUrl}/bot`, `${backupUrl}/bot`] }])
   ];
 
   if (NEZHA_SERVER && NEZHA_KEY) {
@@ -638,6 +657,10 @@ function getFilesForArchitecture(architecture) {
 
 // 获取固定隧道json
 function argoType() {
+  if (DIRECT_WS) {
+    console.log('[direct] DIRECT_WS mode: skipping tunnel config (no cloudflared)');
+    return;
+  }
   if (!ARGO_AUTH || !ARGO_DOMAIN) {
     console.log("ARGO_DOMAIN or ARGO_AUTH is empty, use quick tunnels");
     return;
@@ -651,20 +674,41 @@ function argoType() {
       try { tunnelId = JSON.parse(ARGO_AUTH).TunnelID || tunnelId; } catch (e) { /* 回退 split 结果 */ }
     }
     const credentialsFile = HOSTINGER_MODE ? path.resolve(FILE_PATH, 'tunnel.json') : path.join(FILE_PATH, 'tunnel.json');
-    const tunnelYaml = `
+    // HOSTINGER_MODE: ingress 按 path 路由, 绕开 xray fallback 首包窥探 (cloudflared
+    // 请求在 fallback 入站一律 EOF); WS 路径直达协议 socket, 其余路径 (/sub 等)
+    // 到 Node HTTP 的 UDS 监听。
+    const tunnelYaml = HOSTINGER_MODE ? `
   tunnel: ${tunnelId}
   credentials-file: ${credentialsFile}
   protocol: http2
-  
+
   ingress:
     - hostname: ${ARGO_DOMAIN}
-      service: ${HOSTINGER_MODE ? `unix:${XRAY_SOCK}` : `http://localhost:${ARGO_PORT}`}
+      path: /vless-argo
+      service: unix:${VLESS_WS_SOCK}
+    - hostname: ${ARGO_DOMAIN}
+      path: /vmess-argo
+      service: unix:${VMESS_WS_SOCK}
+    - hostname: ${ARGO_DOMAIN}
+      path: /trojan-argo
+      service: unix:${TROJAN_WS_SOCK}
+    - hostname: ${ARGO_DOMAIN}
+      service: unix:${NODE_SOCK}
+    - service: http_status:404
+  ` : `
+  tunnel: ${tunnelId}
+  credentials-file: ${credentialsFile}
+  protocol: http2
+
+  ingress:
+    - hostname: ${ARGO_DOMAIN}
+      service: http://localhost:${ARGO_PORT}
       originRequest:
         noTLSVerify: true
     - service: http_status:404
   `;
     fs.writeFileSync(path.join(FILE_PATH, 'tunnel.yml'), tunnelYaml);
-    if (HOSTINGER_MODE) alwaysLog(`[hostinger] named tunnel ingress: ${ARGO_DOMAIN} -> unix:${XRAY_SOCK} (tunnel ${tunnelId})`);
+    if (HOSTINGER_MODE) alwaysLog(`[hostinger] named tunnel ingress: ${ARGO_DOMAIN} /vless-argo -> unix:${VLESS_WS_SOCK}, /vmess-argo -> unix:${VMESS_WS_SOCK}, /trojan-argo -> unix:${TROJAN_WS_SOCK}, default -> unix:${NODE_SOCK} (tunnel ${tunnelId})`);
   } else {
     console.log(`Using token connect to tunnel, please set ${ARGO_PORT} in clouudflare`);
   }
@@ -686,9 +730,33 @@ async function waitForQuickTunnelLog(timeoutMs = 30000) {
   return '';
 }
 
+// DIRECT_WS: 当前生效的直连域名 (DIRECT_DOMAIN 优先; 未设时从入站 Host 头学习后填入)
+let directDomain = DIRECT_DOMAIN;
+let directLinksGenerated = false;
+async function ensureDirectLinks(host) {
+  if (!DIRECT_WS) return;
+  const domain = (DIRECT_DOMAIN || host || '').trim();
+  if (!domain) return;
+  if (directLinksGenerated && domain === directDomain) return;
+  directDomain = domain;
+  directLinksGenerated = true;
+  alwaysLog(`[direct] generating sub for direct domain: ${domain}${DIRECT_DOMAIN ? '' : ' (learned from Host header; set DIRECT_DOMAIN explicitly to pin it)'}`);
+  await generateLinks(domain);
+}
+
 // 获取临时隧道domain
 async function extractDomains() {
   let argoDomain;
+
+  if (DIRECT_WS) {
+    // 无隧道: 域名即平台公网域名; DIRECT_DOMAIN 未设时等首个入站请求带来 Host 头再生成
+    if (DIRECT_DOMAIN) {
+      await ensureDirectLinks(DIRECT_DOMAIN);
+    } else {
+      alwaysLog('[direct] DIRECT_DOMAIN not set; sub will be generated from the first inbound Host header (set DIRECT_DOMAIN explicitly to pin it)');
+    }
+    return;
+  }
 
   if (ARGO_AUTH && ARGO_DOMAIN) {
     argoDomain = ARGO_DOMAIN;
@@ -798,13 +866,17 @@ async function generateLinks(argoDomain) {
 
   return new Promise((resolve) => {
     setTimeout(() => {
-      const VMESS = { v: '2', ps: `${nodeName}`, add: CFIP, port: CFPORT, id: UUID, aid: '0', scy: 'auto', net: 'ws', type: 'none', host: argoDomain, path: '/vmess-argo?ed=2560', tls: 'tls', sni: argoDomain, alpn: '', fp: 'firefox' };
+      // DIRECT_WS: 节点直连平台公网域名 443 (平台反代终止 TLS 后把 WS 升级转给 Node),
+      // address/sni/host 均为 DIRECT_DOMAIN (argoDomain 入参即该域名), 不经 CFIP 优选
+      const nodeAddr = DIRECT_WS ? argoDomain : CFIP;
+      const nodePort = DIRECT_WS ? 443 : CFPORT;
+      const VMESS = { v: '2', ps: `${nodeName}`, add: nodeAddr, port: nodePort, id: UUID, aid: '0', scy: 'auto', net: 'ws', type: 'none', host: argoDomain, path: '/vmess-argo?ed=2560', tls: 'tls', sni: argoDomain, alpn: '', fp: 'firefox' };
       let subTxt = `
-vless://${UUID}@${CFIP}:${CFPORT}?encryption=none&security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=%2Fvless-argo%3Fed%3D2560#${nodeName}
+vless://${UUID}@${nodeAddr}:${nodePort}?encryption=none&security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=%2Fvless-argo%3Fed%3D2560#${nodeName}
 
 vmess://${Buffer.from(JSON.stringify(VMESS)).toString('base64')}
 
-trojan://${UUID}@${CFIP}:${CFPORT}?security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=%2Ftrojan-argo%3Fed%3D2560#${nodeName}
+trojan://${UUID}@${nodeAddr}:${nodePort}?security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=%2Ftrojan-argo%3Fed%3D2560#${nodeName}
     `;
 
       // HY2_PORT是有效端口号时生成hysteria2节点
@@ -1000,9 +1072,11 @@ startserver().catch(error => {
 });
 
 // 创建 http 服务器
-/* 2026-12-07: Prisma Compute (Bun spark) stops setInterval timers after startup, so the shim watchdog's 30s loop may never fire. Hook the same health check into HTTP request handling: fire-and-forget on every request (throttled to once per 30s inside shim.js), never delays the response. */ function triggerRequestDrivenTunnelCheck() { try { const fn = (exec && typeof exec.requestDrivenTunnelCheck === 'function') ? exec.requestDrivenTunnelCheck : (typeof globalThis.__requestDrivenTunnelCheck === 'function' ? globalThis.__requestDrivenTunnelCheck : null); if (fn) fn(); } catch (e) {} } const server = http.createServer(async (req, res) => { triggerRequestDrivenTunnelCheck();
+/* 2026-12-07: Prisma Compute (Bun spark) stops setInterval timers after startup, so the shim watchdog's 30s loop may never fire. Hook the same health check into HTTP request handling: fire-and-forget on every request (throttled to once per 30s inside shim.js), never delays the response. */ function triggerRequestDrivenTunnelCheck() { try { const fn = (exec && typeof exec.requestDrivenTunnelCheck === 'function') ? exec.requestDrivenTunnelCheck : (typeof globalThis.__requestDrivenTunnelCheck === 'function' ? globalThis.__requestDrivenTunnelCheck : null); if (fn) fn(); } catch (e) {} } const requestHandler = async (req, res) => { triggerRequestDrivenTunnelCheck();
   // HOSTINGER_MODE 自保活: 记录最近一次外部请求的 Host, 保活时用它发真实入站请求
   if (HOSTINGER_MODE) { try { const h = String(req.headers.host || '').split(':')[0]; if (h && h !== '127.0.0.1' && h !== 'localhost') lastExternalHost = h; } catch (e) {} }
+  // DIRECT_WS: DIRECT_DOMAIN 未设时从入站 Host 头学习直连域名并生成订阅 (fire-and-forget, 不阻塞响应)
+  if (DIRECT_WS && !DIRECT_DOMAIN) { try { const h = String(req.headers.host || '').split(':')[0]; if (h) ensureDirectLinks(h).catch(() => {}); } catch (e) {} }
   const urlPath = req.url.split('?')[0];
 
   // 订阅路由
@@ -1039,9 +1113,86 @@ startserver().catch(error => {
 
   res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Not Found');
-});
+};
+const server = http.createServer(requestHandler);
+
+// DIRECT_WS: Node 自身做 WS 入口代理。平台反代 (apps 域名 443) 终止 TLS 后把
+// WS 升级请求转给本服务; 这里按路径把升级请求原样转发到 xray 的 8001 主入站
+// (xray fallback 按 path 分发到 3002/3003/3004), 双向 pipe 原始字节流。
+// 用 rawHeaders 重建请求行与头, 保证 Sec-WebSocket-Protocol 早期数据 (ed=2560)
+// 与 Sec-WebSocket-Key 等头逐字透传。非三条协议路径的 upgrade 一律 400 拒绝。
+const DIRECT_WS_PATHS = ['/vless-argo', '/vmess-argo', '/trojan-argo'];
+if (DIRECT_WS) {
+  const net = require('net');
+  const xrayPort = Number(ARGO_PORT) || 8001;
+  server.on('upgrade', (req, socket, head) => {
+    triggerRequestDrivenTunnelCheck();
+    const urlPath = String(req.url || '').split('?')[0];
+    if (!DIRECT_WS_PATHS.includes(urlPath)) {
+      try { socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch (e) { /* 忽略 */ }
+      try { socket.destroy(); } catch (e) { /* 忽略 */ }
+      return;
+    }
+    const upstream = net.connect({ host: '127.0.0.1', port: xrayPort });
+    let upstreamReady = false;
+    const killBoth = () => { try { socket.destroy(); } catch (e) { /* 忽略 */ } try { upstream.destroy(); } catch (e) { /* 忽略 */ } };
+    upstream.setTimeout(5000, () => { if (!upstreamReady) killBoth(); });
+    upstream.once('error', killBoth);
+    socket.once('error', killBoth);
+    socket.once('close', () => { try { upstream.destroy(); } catch (e) { /* 忽略 */ } });
+    upstream.once('close', () => { try { socket.destroy(); } catch (e) { /* 忽略 */ } });
+    upstream.once('connect', () => {
+      upstreamReady = true;
+      upstream.setTimeout(0);
+      try {
+        let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
+        for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+        raw += '\r\n';
+        upstream.write(raw);
+        if (head && head.length) upstream.write(head);
+        upstream.pipe(socket);
+        socket.pipe(upstream);
+      } catch (e) { killBoth(); }
+    });
+  });
+  alwaysLog(`[direct] DIRECT_WS mode: ws proxy on ${DIRECT_WS_PATHS.join(',')} -> 127.0.0.1:${xrayPort}, domain=${DIRECT_DOMAIN || '(from Host header)'}`);
+}
 
 server.listen(PORT, () => alwaysLog(`http server is running on ${PORT}!`));
+
+// HOSTINGER_MODE: Node HTTP 服务额外监听 Unix socket, 供 cloudflared ingress 默认
+// 规则把非 WS 路径 (/sub 等) 送进来 (沙箱跨进程 loopback TCP 被隔离, cloudflared
+// 拨不了 127.0.0.1:3000)。cloudflared 的 unix 源站请求形态未定版 (HTTP/1.1 或
+// h2c 均有可能), 故按首字节分发: HTTP/2 前言 "PRI * HTTP/2.0" 交 http2 服务器
+// (allowHTTP1 兼容), 其余交 HTTP/1.1 服务器; 两者共用同一 requestHandler。
+// TCP 3000 监听保留 (平台代理与直连 /sub 依赖它)。
+if (USE_HOSTINGER_XRAY) {
+  try {
+    const net = require('net');
+    const http2 = require('http2');
+    const h2Server = http2.createServer({ allowHTTP1: true });
+    h2Server.on('request', requestHandler);
+    h2Server.on('error', (e) => alwaysLog(`[hostinger] http2 uds server error: ${e && e.message}`));
+    try { fs.rmSync(NODE_SOCK, { force: true }); } catch (e) { /* 忽略 */ }
+    const udsServer = net.createServer((socket) => {
+      // 暂停态 peek 首字节再分发; 不能 resume(): http2 session 靠 readable 驱动,
+      // resume 会让首包在 session 挂载前被流走 (实测 Received bad client magic)。
+      socket.pause();
+      socket.once('readable', () => {
+        const chunk = socket.read();
+        if (!chunk) { try { socket.destroy(); } catch (e) { /* 忽略 */ } return; }
+        const isH2 = chunk.slice(0, 14).toString('latin1') === 'PRI * HTTP/2.0';
+        try { socket.unshift(chunk); } catch (e) { /* 忽略 */ }
+        (isH2 ? h2Server : server).emit('connection', socket);
+      });
+      socket.on('error', () => { /* 忽略单连接错误 */ });
+    });
+    udsServer.on('error', (e) => alwaysLog(`[hostinger] http uds listen failed: ${e && e.message}`));
+    udsServer.listen(NODE_SOCK, () => alwaysLog(`[hostinger] http uds listening on ${NODE_SOCK} (h1+h2)`));
+  } catch (e) {
+    alwaysLog(`[hostinger] http uds setup failed: ${e && e.message}`);
+  }
+}
 
 // HOSTINGER_MODE 自保活: lsnode 在 300 秒无入站请求时退出进程 (隧道流量走 xray 不算 Node 请求),
 // 每约 120 秒给自身 HTTP 服务发一次请求防空闲退出。优先同进程 loopback (不经沙箱跨进程隔离,
