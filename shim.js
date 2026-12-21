@@ -24,7 +24,9 @@ function probeLocalPort(port) {
   let done = false;
   const finish = (line) => { if (done) return; done = true; shimLog(line); };
   if (HOSTINGER_MODE) {
-    const sockPath = path.resolve(process.env.FILE_PATH || '.npm', 'xray.sock');
+    // 与 index.js 同一短路径规则 (/tmp/na-<UUID前8位>-x.sock): 应用目录绝对路径超 AF_UNIX 108 字节上限
+    const sockTag = String(process.env.UUID || 'e39c0a4d-60e7-48c3-899e-b531389d7dae').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'na';
+    const sockPath = `/tmp/na-${sockTag}-x.sock`;
     try {
       const usock = net.connect({ path: sockPath });
       usock.setTimeout(2000);

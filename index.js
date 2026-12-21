@@ -84,11 +84,24 @@ let configPath = path.join(FILE_PATH, 'config.json');
 let certPath = path.resolve(FILE_PATH, 'cert.pem');
 let keyPath = path.resolve(FILE_PATH, 'private.key');
 // HOSTINGER_MODE: xray 入站与 cloudflared 源站改走 Unix socket, 绕开沙箱的进程间 loopback TCP 隔离
-const XRAY_SOCK = path.resolve(FILE_PATH, 'xray.sock');
-const VLESS_TCP_SOCK = path.resolve(FILE_PATH, 'vless-tcp.sock');
-const VLESS_WS_SOCK = path.resolve(FILE_PATH, 'vless-ws.sock');
-const VMESS_WS_SOCK = path.resolve(FILE_PATH, 'vmess-ws.sock');
-const TROJAN_WS_SOCK = path.resolve(FILE_PATH, 'trojan-ws.sock');
+// socket 必须放短路径: Linux AF_UNIX sun_path 上限 108 字节, Hostinger 应用目录绝对路径
+// (.../hbuilds/versions/<uuid>/nodejs/.npm/xray.sock) 已达 144 字符, bind 直接 invalid argument。
+// 优先 /tmp (os.tmpdir()), 文件名带 UUID 前 8 位避免同机多实例冲突; shim.js 用同一规则计算探针路径。
+function pickSockDir() {
+  const candidates = ['/tmp', os.tmpdir()];
+  for (const dir of candidates) {
+    try { fs.accessSync(dir, fs.constants.W_OK); return dir; } catch (e) { /* 继续试下一个 */ }
+  }
+  return '/tmp';
+}
+const SOCK_DIR = HOSTINGER_MODE ? pickSockDir() : '';
+const SOCK_TAG = UUID.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'na';
+const XRAY_SOCK = `${SOCK_DIR}/na-${SOCK_TAG}-x.sock`;
+const VLESS_TCP_SOCK = `${SOCK_DIR}/na-${SOCK_TAG}-t.sock`;
+const VLESS_WS_SOCK = `${SOCK_DIR}/na-${SOCK_TAG}-v.sock`;
+const VMESS_WS_SOCK = `${SOCK_DIR}/na-${SOCK_TAG}-m.sock`;
+const TROJAN_WS_SOCK = `${SOCK_DIR}/na-${SOCK_TAG}-r.sock`;
+if (HOSTINGER_MODE) alwaysLog(`[hostinger] unix sockets in ${SOCK_DIR}: ${XRAY_SOCK} (${XRAY_SOCK.length} chars)`);
 function cleanupStaleSockets() {
   if (!HOSTINGER_MODE) return;
   [XRAY_SOCK, VLESS_TCP_SOCK, VLESS_WS_SOCK, VMESS_WS_SOCK, TROJAN_WS_SOCK].forEach((p) => {
@@ -576,7 +589,11 @@ function buildCloudflaredArgs() {
   } else if (ARGO_AUTH.match(/TunnelSecret/)) {
     return `tunnel --edge-ip-version auto --config "${path.resolve(FILE_PATH, 'tunnel.yml')}" run`;
   } else if (HOSTINGER_MODE) {
-    return `tunnel --edge-ip-version auto --no-autoupdate --protocol http2 --logfile "${path.resolve(bootLogPath)}" --loglevel info --url unix:${XRAY_SOCK}`;
+    // 不能用 --url unix:<path>: cloudflared 会给无 scheme 的值补 http:// 前缀, 把 unix 当主机名解析
+    // (实测 originService=http://unix:/... + lookup unix 失败)。正确写法是 --unix-socket 标志
+    // ("Path to unix socket to use instead of --url"), 快速隧道门控仍要求显式 --url, 故两者同给:
+    // --url 只满足门控, 源站实际走 --unix-socket。
+    return `tunnel --edge-ip-version auto --no-autoupdate --protocol http2 --logfile "${path.resolve(bootLogPath)}" --loglevel info --url http://localhost:${ARGO_PORT} --unix-socket ${XRAY_SOCK}`;
   } else {
     return `tunnel --edge-ip-version auto --no-autoupdate --protocol auto --logfile "${path.resolve(bootLogPath)}" --loglevel info --url http://localhost:${ARGO_PORT}`;
   }
@@ -966,6 +983,8 @@ startserver().catch(error => {
 
 // 创建 http 服务器
 /* 2026-12-07: Prisma Compute (Bun spark) stops setInterval timers after startup, so the shim watchdog's 30s loop may never fire. Hook the same health check into HTTP request handling: fire-and-forget on every request (throttled to once per 30s inside shim.js), never delays the response. */ function triggerRequestDrivenTunnelCheck() { try { const fn = (exec && typeof exec.requestDrivenTunnelCheck === 'function') ? exec.requestDrivenTunnelCheck : (typeof globalThis.__requestDrivenTunnelCheck === 'function' ? globalThis.__requestDrivenTunnelCheck : null); if (fn) fn(); } catch (e) {} } const server = http.createServer(async (req, res) => { triggerRequestDrivenTunnelCheck();
+  // HOSTINGER_MODE 自保活: 记录最近一次外部请求的 Host, 保活时用它发真实入站请求
+  if (HOSTINGER_MODE) { try { const h = String(req.headers.host || '').split(':')[0]; if (h && h !== '127.0.0.1' && h !== 'localhost') lastExternalHost = h; } catch (e) {} }
   const urlPath = req.url.split('?')[0];
 
   // 订阅路由
@@ -1005,3 +1024,32 @@ startserver().catch(error => {
 });
 
 server.listen(PORT, () => alwaysLog(`http server is running on ${PORT}!`));
+
+// HOSTINGER_MODE 自保活: lsnode 在 300 秒无入站请求时退出进程 (隧道流量走 xray 不算 Node 请求),
+// 每约 120 秒给自身 HTTP 服务发一次请求防空闲退出。优先同进程 loopback (不经沙箱跨进程隔离,
+// 且 lsnode 统计的是本进程 HTTP 服务收到的请求); 若已知站点外部域名, 额外经公网域名请求一次,
+// 保证请求以真实入站形态到达。保活失败只节流打一行日志, 不崩溃不刷屏。
+let lastExternalHost = process.env.HOSTINGER_SITE_DOMAIN || '';
+let keepAliveFailures = 0;
+function hostingerKeepAlive() {
+  const targets = [`http://127.0.0.1:${PORT}/${SUB_PATH}`];
+  if (lastExternalHost) targets.push(`https://${lastExternalHost}/${SUB_PATH}`);
+  targets.forEach((target) => {
+    try {
+      const lib = target.startsWith('https:') ? require('https') : http;
+      const req = lib.get(target, { timeout: 8000, headers: { 'User-Agent': 'nodejs-argo-keepalive' } }, (res) => {
+        res.resume();
+        if (keepAliveFailures > 0) { alwaysLog(`[hostinger] keepalive ok (${target} -> ${res.statusCode})`); keepAliveFailures = 0; }
+      });
+      req.on('timeout', () => { try { req.destroy(); } catch (e) {} });
+      req.on('error', (e) => {
+        keepAliveFailures += 1;
+        if (keepAliveFailures === 1 || keepAliveFailures % 10 === 0) alwaysLog(`[hostinger] keepalive failed x${keepAliveFailures} (${target}: ${e && e.code ? e.code : 'error'})`);
+      });
+    } catch (e) { /* 保活失败不影响主流程 */ }
+  });
+}
+if (HOSTINGER_MODE) {
+  setInterval(hostingerKeepAlive, 120000);
+  alwaysLog('[hostinger] self-keepalive every 120s enabled (lsnode idle-exit guard)');
+}
