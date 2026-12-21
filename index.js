@@ -677,10 +677,17 @@ function argoType() {
     // HOSTINGER_MODE: ingress 按 path 路由, 绕开 xray fallback 首包窥探 (cloudflared
     // 请求在 fallback 入站一律 EOF); WS 路径直达协议 socket, 其余路径 (/sub 等)
     // 到 Node HTTP 的 UDS 监听。
+    // 第五轮: 边缘协议必须走 QUIC (auto 优先 QUIC, 失败回退 http2)。源码级根因
+    // (cloudflared master 73fc76df): http2 边缘下 handleMissingRequestParts 只给
+    // TypeHTTP 请求填 URL.Host, TypeWebsocket 不填; unixSocketPath.RoundTrip 只改
+    // Scheme 不填 URL.Host (httpHostHeader 对 unix 源站是 no-op, start() 根本不读),
+    // Go http.Transport 对 URL.Host 为空的请求直接报 "http: no Host in request
+    // URL" —— WS 升级在 cloudflared 内部就失败, 根本到不了源站。QUIC 路径
+    // buildHTTPRequest 用边缘给的绝对 URL dest 建请求, URL.Host 有值, 故 WS 可通。
     const tunnelYaml = HOSTINGER_MODE ? `
   tunnel: ${tunnelId}
   credentials-file: ${credentialsFile}
-  protocol: http2
+  protocol: auto
 
   ingress:
     - hostname: ${ARGO_DOMAIN}
@@ -708,7 +715,7 @@ function argoType() {
     - service: http_status:404
   `;
     fs.writeFileSync(path.join(FILE_PATH, 'tunnel.yml'), tunnelYaml);
-    if (HOSTINGER_MODE) alwaysLog(`[hostinger] named tunnel ingress: ${ARGO_DOMAIN} /vless-argo -> unix:${VLESS_WS_SOCK}, /vmess-argo -> unix:${VMESS_WS_SOCK}, /trojan-argo -> unix:${TROJAN_WS_SOCK}, default -> unix:${NODE_SOCK} (tunnel ${tunnelId})`);
+    if (HOSTINGER_MODE) alwaysLog(`[hostinger] named tunnel ingress: ${ARGO_DOMAIN} /vless-argo -> unix:${VLESS_WS_SOCK}, /vmess-argo -> unix:${VMESS_WS_SOCK}, /trojan-argo -> unix:${TROJAN_WS_SOCK}, default -> unix:${NODE_SOCK} (tunnel ${tunnelId}, edge protocol auto: QUIC required for WS over unix origin, http2 fallback keeps /sub only)`);
   } else {
     console.log(`Using token connect to tunnel, please set ${ARGO_PORT} in clouudflare`);
   }

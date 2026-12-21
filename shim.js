@@ -275,10 +275,7 @@ function readTunnelDomain() {
     return last ? last[1] : '';
   } catch (e) { return ''; }
 }
-// 最近一次 cloudflared 成功注册边缘连接的时间 (ms epoch, 无则 0)。源站类失败
-// (502/EOF) 时杀 cloudflared 无用且造成域名 churn; 隧道连接本身近期注册成功说明
-// cloudflared 与边缘链路健康, 故障在源站侧, 看门狗只记录不杀。仅当长时间无
-// Registered (隧道连接真断) 才重启。
+// 最近一次 cloudflared 成功注册边缘连接的时间 (ms epoch, 无则 0)。
 function lastRegisteredAt() {
   try {
     const logPath = path.join(process.env.FILE_PATH || '.npm', 'boot.log');
@@ -294,9 +291,55 @@ function lastRegisteredAt() {
     return last;
   } catch (e) { return 0; }
 }
-function originFailureButTunnelRegistered() {
+function tunnelRegisteredWithin15m() {
   const reg = lastRegisteredAt();
-  return reg > 0 && (Date.now() - reg) < 5 * 60 * 1000;
+  return reg > 0 && (Date.now() - reg) < 15 * 60 * 1000;
+}
+// 第五轮: 探测失败按类别分流。源站侧失败 (Cloudflare 502/503/504/52x: 隧道把请求
+// 送到了源站但源站没应答好) 杀 cloudflared 毫无作用, 只会造成重启 churn ——
+// 永不 kill, 只记录。隧道侧失败 (530/1033 无在线连接器、超时、连接错误) 才累计
+// bad check; 累计 3 次且 boot.log 15 分钟内无 Registered (隧道连接真断) 才重启
+// cloudflared; 15 分钟内注册过说明边缘链路活着, 同样不杀。
+function classifyProbeFailure(why) {
+  const m = /^http (\d{3})$/.exec(String(why || ''));
+  if (m) {
+    const code = parseInt(m[1], 10);
+    if (code === 530) return 'tunnel'; // Cloudflare Tunnel error 1033 页以 HTTP 530 返回
+    return 'origin'; // 502/503/504/52x 及其余状态码: 请求已到达源站侧
+  }
+  return 'tunnel'; // timeout / DNS / 连接错误: 隧道侧
+}
+let originBadChecks = 0;
+function killStuckCloudflared(bot) {
+  shimLog('[shim] tunnel unreachable from outside, killing stuck cloudflared so it restarts');
+  try { bot.kill('SIGTERM'); } catch (e) {}
+  setTimeout(() => { try { if (bot.exitCode === null && !bot.signalCode) bot.kill('SIGKILL'); } catch (e) {} }, 5000);
+}
+function noteTunnelSideFailure(bot, why) {
+  tunnelBadChecks++;
+  shimLog('[shim] tunnel health: external ws probe failed: ' + why + ' (bad check ' + tunnelBadChecks + '/3)');
+  if (tunnelBadChecks >= 3) {
+    tunnelBadChecks = 0;
+    if (tunnelRegisteredWithin15m()) {
+      shimLog('[shim] tunnel health: tunnel-side probe failing but tunnel registered within 15m, not killing cloudflared');
+      return;
+    }
+    killStuckCloudflared(bot);
+  }
+}
+function noteProbeResult(bot, probe) {
+  if (probe.ok) {
+    tunnelBadChecks = 0;
+    originBadChecks = 0;
+    shimLog('[shim] tunnel health: external ws probe ok (' + probe.why + ')');
+    return;
+  }
+  if (classifyProbeFailure(probe.why) === 'origin') {
+    originBadChecks++;
+    shimLog('[shim] tunnel health: external ws probe failed: ' + probe.why + ' (origin-side failure #' + originBadChecks + ', not killing cloudflared)');
+    return;
+  }
+  noteTunnelSideFailure(bot, probe.why);
 }
 function probeTunnelWs(domain) {
   return new Promise((resolve) => {
@@ -351,24 +394,7 @@ async function checkTunnelHealthHostinger(bot) {
     tunnelProbeInFlight = true;
     let probe;
     try { probe = await probeTunnelWs(namedDomain); } finally { tunnelProbeInFlight = false; }
-    if (probe.ok) {
-      tunnelBadChecks = 0;
-      shimLog('[shim] tunnel health: external ws probe ok (' + probe.why + ')');
-      return;
-    }
-    tunnelBadChecks++;
-    shimLog('[shim] tunnel health: external ws probe failed: ' + probe.why + ' (bad check ' + tunnelBadChecks + '/3)');
-    if (tunnelBadChecks >= 3) {
-      tunnelBadChecks = 0;
-      if (originFailureButTunnelRegistered()) {
-        // 隧道连接近期注册成功: 故障在源站侧 (502/EOF), 杀 cloudflared 无用且造成 churn, 只记录
-        shimLog('[shim] tunnel health: origin probe failing but tunnel registered within 5m, not killing cloudflared (origin-side failure)');
-        return;
-      }
-      shimLog('[shim] tunnel unreachable from outside, killing stuck cloudflared so it restarts');
-      try { bot.kill('SIGTERM'); } catch (e) {}
-      setTimeout(() => { try { if (bot.exitCode === null && !bot.signalCode) bot.kill('SIGKILL'); } catch (e) {} }, 5000);
-    }
+    noteProbeResult(bot, probe);
     return;
   }
   const domain = readTunnelDomain();
@@ -387,40 +413,24 @@ async function checkTunnelHealthHostinger(bot) {
   }
   if (!domain) {
     if (Date.now() - tunnelStartedAt > 180000) {
-      tunnelBadChecks++;
-      shimLog('[shim] tunnel health: no tunnel domain in boot.log yet (bad check ' + tunnelBadChecks + '/3)');
+      noteTunnelSideFailure(bot, 'no tunnel domain in boot.log yet');
     } else {
       shimLog('[shim] tunnel health: waiting for tunnel domain in boot.log');
-      return;
     }
-  } else if (Date.now() - tunnelDomainSeenAt < 60000) {
+    return;
+  }
+  if (Date.now() - tunnelDomainSeenAt < 60000) {
     shimLog('[shim] tunnel health: grace period after domain change, skipping probe');
     return;
-  } else if (tunnelProbeInFlight) {
+  }
+  if (tunnelProbeInFlight) {
     shimLog('[shim] tunnel health: previous probe still in flight, skipping');
     return;
-  } else {
-    tunnelProbeInFlight = true;
-    let probe;
-    try { probe = await probeTunnelWs(domain); } finally { tunnelProbeInFlight = false; }
-    if (probe.ok) {
-      tunnelBadChecks = 0;
-      shimLog('[shim] tunnel health: external ws probe ok (' + probe.why + ')');
-      return;
-    }
-    tunnelBadChecks++;
-    shimLog('[shim] tunnel health: external ws probe failed: ' + probe.why + ' (bad check ' + tunnelBadChecks + '/3)');
   }
-  if (tunnelBadChecks >= 3) {
-    tunnelBadChecks = 0;
-    if (originFailureButTunnelRegistered()) {
-      shimLog('[shim] tunnel health: origin probe failing but tunnel registered within 5m, not killing cloudflared (origin-side failure)');
-      return;
-    }
-    shimLog('[shim] tunnel unreachable from outside, killing stuck cloudflared so it restarts');
-    try { bot.kill('SIGTERM'); } catch (e) {}
-    setTimeout(() => { try { if (bot.exitCode === null && !bot.signalCode) bot.kill('SIGKILL'); } catch (e) {} }, 5000);
-  }
+  tunnelProbeInFlight = true;
+  let probe;
+  try { probe = await probeTunnelWs(domain); } finally { tunnelProbeInFlight = false; }
+  noteProbeResult(bot, probe);
 }
 
 // 2026-12-07: the watchdog used to log only from inside its 30s interval,
