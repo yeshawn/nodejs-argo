@@ -5,6 +5,9 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const net = require('net');
+const https = require('https');
+// HOSTINGER_MODE: 沙箱隔离进程间 loopback TCP, 健康检查改走外部 WS 探测, 域名变化触发订阅重生成
+const HOSTINGER_MODE = ['1', 'true', 'yes'].includes((process.env.HOSTINGER_MODE || '').toLowerCase());
 
 // Shim logs bypass console.log on purpose: index.js replaces console.log /
 // console.error with no-ops when SHOW_LOG is off, which would silently
@@ -14,11 +17,23 @@ function shimLog(msg) {
   try { process.stdout.write(msg + '\n'); } catch (e) { try { console.log(msg); } catch (e2) {} }
 }
 
-// Startup diagnostic: is the local Xray listener on 127.0.0.1:8001 reachable
-// from inside this sandbox? Logs exactly one line; never throws.
+// Startup diagnostic: is the local Xray listener reachable from inside this
+// sandbox? Logs exactly one line; never throws. HOSTINGER_MODE probes the
+// xray Unix socket instead of 127.0.0.1:8001.
 function probeLocalPort(port) {
   let done = false;
   const finish = (line) => { if (done) return; done = true; shimLog(line); };
+  if (HOSTINGER_MODE) {
+    const sockPath = path.resolve(process.env.FILE_PATH || '.npm', 'xray.sock');
+    try {
+      const usock = net.connect({ path: sockPath });
+      usock.setTimeout(2000);
+      usock.once('connect', () => { finish('[shim] xray.sock connect test: OK (' + sockPath + ' reachable)'); try { usock.end(); } catch (e) {} });
+      usock.once('timeout', () => { finish('[shim] xray.sock connect test: FAILED (' + sockPath + ' timeout after 2000ms)'); try { usock.destroy(); } catch (e) {} });
+      usock.once('error', (e) => { finish('[shim] xray.sock connect test: FAILED (' + sockPath + ' ' + (e && e.code ? e.code : 'error') + ': ' + (e && e.message ? e.message : 'unknown') + ')'); });
+    } catch (e) { finish('[shim] xray.sock connect test: FAILED (probe error: ' + (e && e.message ? e.message : 'unknown') + ')'); }
+    return;
+  }
   try {
     const sock = net.connect({ host: '127.0.0.1', port: port });
     sock.setTimeout(2000);
@@ -116,6 +131,106 @@ function scheduleTunnelRestart() {
   }, delayMs);
 }
 
+// HOSTINGER_MODE helpers: the sandbox blocks cross-process loopback TCP, so
+// the metrics endpoint on 127.0.0.1:20241 is unreachable and the metrics-based
+// check below would restart cloudflared forever. Instead: track the quick
+// tunnel domain from boot.log (regenerating the subscription on change via
+// globalThis.__onTunnelDomain) and health-probe the tunnel from outside with
+// a real WebSocket upgrade request, which exercises edge -> cloudflared ->
+// unix socket -> xray end to end.
+let lastTunnelDomain = '';
+let tunnelDomainSeenAt = 0;
+let tunnelProbeInFlight = false;
+function readTunnelDomain() {
+  try {
+    const logPath = path.join(process.env.FILE_PATH || '.npm', 'boot.log');
+    if (!fs.existsSync(logPath)) return '';
+    const content = fs.readFileSync(logPath, 'utf8');
+    const matches = content.match(/https?:\/\/([^ ]*trycloudflare\.com)/g);
+    if (!matches || !matches.length) return '';
+    const last = matches[matches.length - 1].match(/https?:\/\/([^ ]*trycloudflare\.com)/);
+    return last ? last[1] : '';
+  } catch (e) { return ''; }
+}
+function probeTunnelWs(domain) {
+  return new Promise((resolve) => {
+    let settled = false;
+    // Hard deadline: the socket timeout does not fire while a TLS handshake
+    // stalls, which would otherwise hang the probe (and pile up checks).
+    const deadline = setTimeout(() => { try { req.destroy(); } catch (e) {} done(false, 'timeout'); }, 10000);
+    const done = (ok, why) => { if (settled) return; settled = true; clearTimeout(deadline); resolve({ ok: ok, why: why }); };
+    let req;
+    try {
+      req = https.request({
+        host: domain,
+        port: 443,
+        path: '/vless-argo?ed=2560',
+        method: 'GET',
+        headers: {
+          'Connection': 'Upgrade',
+          'Upgrade': 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        },
+        timeout: 8000,
+      });
+      req.once('upgrade', (res, socket) => { try { socket.destroy(); } catch (e) {} done(true, 'ws 101'); });
+      req.once('response', (res) => { try { res.resume(); } catch (e) {} done(false, 'http ' + res.statusCode); });
+      req.once('timeout', () => { try { req.destroy(); } catch (e) {} done(false, 'timeout'); });
+      req.once('error', (e) => done(false, (e && e.message) || 'error'));
+      req.end();
+    } catch (e) { done(false, (e && e.message) || 'error'); }
+  });
+}
+async function checkTunnelHealthHostinger(bot) {
+  const domain = readTunnelDomain();
+  if (domain && domain !== lastTunnelDomain) {
+    lastTunnelDomain = domain;
+    tunnelDomainSeenAt = Date.now();
+    tunnelBadChecks = 0;
+    shimLog('[shim] tunnel health: tunnel domain is ' + domain);
+    try {
+      const fn = globalThis.__onTunnelDomain;
+      if (typeof fn === 'function') {
+        Promise.resolve().then(() => fn(domain)).catch((e) => shimLog('[shim] tunnel domain hook error: ' + (e && e.message)));
+      }
+    } catch (e) { shimLog('[shim] tunnel domain hook error: ' + (e && e.message)); }
+    return;
+  }
+  if (!domain) {
+    if (Date.now() - tunnelStartedAt > 180000) {
+      tunnelBadChecks++;
+      shimLog('[shim] tunnel health: no tunnel domain in boot.log yet (bad check ' + tunnelBadChecks + '/3)');
+    } else {
+      shimLog('[shim] tunnel health: waiting for tunnel domain in boot.log');
+      return;
+    }
+  } else if (Date.now() - tunnelDomainSeenAt < 60000) {
+    shimLog('[shim] tunnel health: grace period after domain change, skipping probe');
+    return;
+  } else if (tunnelProbeInFlight) {
+    shimLog('[shim] tunnel health: previous probe still in flight, skipping');
+    return;
+  } else {
+    tunnelProbeInFlight = true;
+    let probe;
+    try { probe = await probeTunnelWs(domain); } finally { tunnelProbeInFlight = false; }
+    if (probe.ok) {
+      tunnelBadChecks = 0;
+      shimLog('[shim] tunnel health: external ws probe ok (' + probe.why + ')');
+      return;
+    }
+    tunnelBadChecks++;
+    shimLog('[shim] tunnel health: external ws probe failed: ' + probe.why + ' (bad check ' + tunnelBadChecks + '/3)');
+  }
+  if (tunnelBadChecks >= 3) {
+    tunnelBadChecks = 0;
+    shimLog('[shim] tunnel unreachable from outside, killing stuck cloudflared so it restarts');
+    try { bot.kill('SIGTERM'); } catch (e) {}
+    setTimeout(() => { try { if (bot.exitCode === null && !bot.signalCode) bot.kill('SIGKILL'); } catch (e) {} }, 5000);
+  }
+}
+
 // 2026-12-07: the watchdog used to log only from inside its 30s interval,
 // so a timer that never fires meant total silence. It now logs synchronously
 // when it starts, runs its first check immediately, and logs via shimLog
@@ -141,6 +256,7 @@ function watchTunnelHealth() {
         shimLog('[shim] tunnel health: startup grace, skipping check');
         return;
       }
+      if (HOSTINGER_MODE) { await checkTunnelHealthHostinger(bot); return; }
       let haConns = null; let haOk = false;
       let fetchError = null;
       try {

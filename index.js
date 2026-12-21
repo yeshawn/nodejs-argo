@@ -31,6 +31,7 @@ const NAME = process.env.NAME || '';                        // 节点名称
 const CHAT_ID = process.env.CHAT_ID || '';                  // Telegram chat_id  两个变量不全不推送节点到TG 
 const BOT_TOKEN = process.env.BOT_TOKEN || '';              // Telegram bot_token 两个变量不全不推送节点到TG 
 const SHOW_LOG = !['false', 'disable', 'no'].includes((process.env.SHOW_LOG || 'true').toLowerCase()); // 是否显示日志输出，true/yes显示，false/disable/no屏蔽，默认显示
+const HOSTINGER_MODE = ['1', 'true', 'yes'].includes((process.env.HOSTINGER_MODE || '').toLowerCase()); // Hostinger Free 沙箱适配: 进程间 loopback TCP 被隔离时启用 Unix socket 源站 + 外部隧道健康检查, 默认关闭
 
 // 控制日志输出
 if (!SHOW_LOG) {
@@ -82,6 +83,26 @@ let bootLogPath = path.join(FILE_PATH, 'boot.log');
 let configPath = path.join(FILE_PATH, 'config.json');
 let certPath = path.resolve(FILE_PATH, 'cert.pem');
 let keyPath = path.resolve(FILE_PATH, 'private.key');
+// HOSTINGER_MODE: xray 入站与 cloudflared 源站改走 Unix socket, 绕开沙箱的进程间 loopback TCP 隔离
+const XRAY_SOCK = path.resolve(FILE_PATH, 'xray.sock');
+const VLESS_TCP_SOCK = path.resolve(FILE_PATH, 'vless-tcp.sock');
+const VLESS_WS_SOCK = path.resolve(FILE_PATH, 'vless-ws.sock');
+const VMESS_WS_SOCK = path.resolve(FILE_PATH, 'vmess-ws.sock');
+const TROJAN_WS_SOCK = path.resolve(FILE_PATH, 'trojan-ws.sock');
+function cleanupStaleSockets() {
+  if (!HOSTINGER_MODE) return;
+  [XRAY_SOCK, VLESS_TCP_SOCK, VLESS_WS_SOCK, VMESS_WS_SOCK, TROJAN_WS_SOCK].forEach((p) => {
+    try { fs.rmSync(p, { force: true }); } catch (e) { /* 忽略 */ }
+  });
+}
+// HOSTINGER_MODE: 隧道域名变化时由 shim 看门狗回调, 重新生成订阅嵌入新域名
+let currentArgoDomain = '';
+globalThis.__onTunnelDomain = async (domain) => {
+  if (!HOSTINGER_MODE || !domain || domain === currentArgoDomain) return;
+  currentArgoDomain = domain;
+  console.log('[hostinger] tunnel domain changed, regenerating sub:', domain);
+  await generateLinks(domain);
+};
 
 // 如果订阅器上存在历史运行节点则先删除
 function deleteNodes() {
@@ -240,7 +261,14 @@ function getCertificateFingerprint(certPath) {
 async function generateConfig() {
   const config = {
     log: { access: '/dev/null', error: '/dev/null', loglevel: 'none' },
-    inbounds: [
+    inbounds: HOSTINGER_MODE ? [
+      // HOSTINGER_MODE: 全部入站监听 Unix socket, fallback 目标同样走 socket, 不经过被沙箱隔离的 loopback TCP
+      { tag: 'vless-fallback-in', listen: XRAY_SOCK, port: 0, protocol: 'vless', settings: { clients: [{ id: UUID, flow: 'xtls-rprx-vision' }], decryption: 'none', fallbacks: [{ dest: VLESS_TCP_SOCK }, { path: "/vless-argo", dest: VLESS_WS_SOCK }, { path: "/vmess-argo", dest: VMESS_WS_SOCK }, { path: "/trojan-argo", dest: TROJAN_WS_SOCK }] }, streamSettings: { network: 'tcp' } },
+      { tag: 'vless-tcp-in', listen: VLESS_TCP_SOCK, port: 0, protocol: "vless", settings: { clients: [{ id: UUID }], decryption: "none" }, streamSettings: { network: "tcp", security: "none" } },
+      { tag: 'vless-ws-in', listen: VLESS_WS_SOCK, port: 0, protocol: "vless", settings: { clients: [{ id: UUID, level: 0 }], decryption: "none" }, streamSettings: { network: "ws", security: "none", wsSettings: { path: "/vless-argo" } }, sniffing: { enabled: true, destOverride: ["http", "tls", "quic"], metadataOnly: false } },
+      { tag: 'vmess-ws-in', listen: VMESS_WS_SOCK, port: 0, protocol: "vmess", settings: { clients: [{ id: UUID, alterId: 0 }] }, streamSettings: { network: "ws", wsSettings: { path: "/vmess-argo" } }, sniffing: { enabled: true, destOverride: ["http", "tls", "quic"], metadataOnly: false } },
+      { tag: 'trojan-ws-in', listen: TROJAN_WS_SOCK, port: 0, protocol: "trojan", settings: { clients: [{ password: UUID }] }, streamSettings: { network: "ws", security: "none", wsSettings: { path: "/trojan-argo" } }, sniffing: { enabled: true, destOverride: ["http", "tls", "quic"], metadataOnly: false } },
+    ] : [
       { tag: 'vless-fallback-in', port: ARGO_PORT, listen: '::', protocol: 'vless', settings: { clients: [{ id: UUID, flow: 'xtls-rprx-vision' }], decryption: 'none', fallbacks: [{ dest: 3001 }, { path: "/vless-argo", dest: 3002 }, { path: "/vmess-argo", dest: 3003 }, { path: "/trojan-argo", dest: 3004 }] }, streamSettings: { network: 'tcp' } },
       { tag: 'vless-tcp-in', port: 3001, listen: "127.0.0.1", protocol: "vless", settings: { clients: [{ id: UUID }], decryption: "none" }, streamSettings: { network: "tcp", security: "none" } },
       { tag: 'vless-ws-in', port: 3002, listen: "127.0.0.1", protocol: "vless", settings: { clients: [{ id: UUID, level: 0 }], decryption: "none" }, streamSettings: { network: "ws", security: "none", wsSettings: { path: "/vless-argo" } }, sniffing: { enabled: true, destOverride: ["http", "tls", "quic"], metadataOnly: false } },
@@ -514,6 +542,7 @@ uuid: ${UUID}`;
   }
 
   // 运行xray
+  cleanupStaleSockets();
   const command1 = `nohup ${webPath} -c ${FILE_PATH}/config.json >/dev/null 2>&1 &`;
   try {
     await exec(command1);
@@ -525,15 +554,7 @@ uuid: ${UUID}`;
 
   // 运行cloudflared
   if (fs.existsSync(botPath)) {
-    let args;
-
-    if (ARGO_AUTH.match(/^[A-Z0-9a-z=]{120,}$/)) {
-      args = `tunnel --edge-ip-version auto --no-autoupdate --protocol auto run --token ${ARGO_AUTH}`;
-    } else if (ARGO_AUTH.match(/TunnelSecret/)) {
-      args = `tunnel --edge-ip-version auto --config "${path.resolve(FILE_PATH, 'tunnel.yml')}" run`;
-    } else {
-      args = `tunnel --edge-ip-version auto --no-autoupdate --protocol auto --logfile "${path.resolve(bootLogPath)}" --loglevel info --url http://localhost:${ARGO_PORT}`;
-    }
+    const args = buildCloudflaredArgs();
 
     try {
       await exec(`nohup "${path.resolve(botPath)}" ${args} >/dev/null 2>&1 &`);
@@ -544,6 +565,21 @@ uuid: ${UUID}`;
     }
   }
   await new Promise((resolve) => setTimeout(resolve, 5000));
+}
+
+// cloudflared 启动参数; HOSTINGER_MODE 下临时隧道源站改指 xray 的 Unix socket,
+// 并固定 http2 协议 (该沙箱 UDP 7844 不通, auto 会先耗约 90 秒等 QUIC 超时再回退)
+function buildCloudflaredArgs() {
+  if (ARGO_AUTH.match(/^[A-Z0-9a-z=]{120,}$/)) {
+    // token 隧道的 ingress 在 Cloudflare 后台配置; HOSTINGER_MODE 下需在后台把源站设为 unix socket
+    return `tunnel --edge-ip-version auto --no-autoupdate --protocol ${HOSTINGER_MODE ? 'http2' : 'auto'} run --token ${ARGO_AUTH}`;
+  } else if (ARGO_AUTH.match(/TunnelSecret/)) {
+    return `tunnel --edge-ip-version auto --config "${path.resolve(FILE_PATH, 'tunnel.yml')}" run`;
+  } else if (HOSTINGER_MODE) {
+    return `tunnel --edge-ip-version auto --no-autoupdate --protocol http2 --logfile "${path.resolve(bootLogPath)}" --loglevel info --url unix:${XRAY_SOCK}`;
+  } else {
+    return `tunnel --edge-ip-version auto --no-autoupdate --protocol auto --logfile "${path.resolve(bootLogPath)}" --loglevel info --url http://localhost:${ARGO_PORT}`;
+  }
 }
 
 // 根据系统架构返回对应的url
@@ -588,7 +624,7 @@ function argoType() {
   
   ingress:
     - hostname: ${ARGO_DOMAIN}
-      service: http://localhost:${ARGO_PORT}
+      service: ${HOSTINGER_MODE ? `unix:${XRAY_SOCK}` : `http://localhost:${ARGO_PORT}`}
       originRequest:
         noTLSVerify: true
     - service: http_status:404
@@ -621,6 +657,7 @@ async function extractDomains() {
 
   if (ARGO_AUTH && ARGO_DOMAIN) {
     argoDomain = ARGO_DOMAIN;
+    currentArgoDomain = argoDomain;
     console.log('ARGO_DOMAIN:', argoDomain);
     await generateLinks(argoDomain);
   } else {
@@ -638,6 +675,7 @@ async function extractDomains() {
 
       if (argoDomains.length > 0) {
         argoDomain = argoDomains[0];
+        currentArgoDomain = argoDomain;
         console.log('ArgoDomain:', argoDomain);
         await generateLinks(argoDomain);
       } else {
@@ -656,7 +694,7 @@ async function extractDomains() {
         }
         killBotProcess();
         await new Promise((resolve) => setTimeout(resolve, 3000));
-        const args = `tunnel --edge-ip-version auto --no-autoupdate --protocol auto --logfile "${path.resolve(bootLogPath)}" --loglevel info --url http://localhost:${ARGO_PORT}`;
+        const args = buildCloudflaredArgs();
         try {
           await exec(`nohup "${path.resolve(botPath)}" ${args} >/dev/null 2>&1 &`);
           console.log(`${botName} is running`);
@@ -825,7 +863,8 @@ async function uploadNodes() {
 // 90s后删除相关文件
 function cleanFiles() {
   setTimeout(() => {
-    const filesToDelete = [bootLogPath, configPath, listPath, certPath, keyPath]; // keep running web/bot binaries so the tunnel stays up
+    // HOSTINGER_MODE 下保留 boot.log: shim 看门狗靠它跟踪隧道域名变化并触发订阅重生成
+    const filesToDelete = HOSTINGER_MODE ? [configPath, listPath, certPath, keyPath] : [bootLogPath, configPath, listPath, certPath, keyPath]; // keep running web/bot binaries so the tunnel stays up
 
     if (NEZHA_PORT) {
       filesToDelete.push(npmPath);
