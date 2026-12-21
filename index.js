@@ -580,20 +580,31 @@ uuid: ${UUID}`;
   await new Promise((resolve) => setTimeout(resolve, 5000));
 }
 
-// cloudflared 启动参数; HOSTINGER_MODE 下临时隧道源站改指 xray 的 Unix socket,
-// 并固定 http2 协议 (该沙箱 UDP 7844 不通, auto 会先耗约 90 秒等 QUIC 超时再回退)
+// cloudflared 启动参数; HOSTINGER_MODE 下源站必须走 xray 的 Unix socket, 并固定 http2
+// 协议 (该沙箱 UDP 7844 不通, auto 会先耗约 90 秒等 QUIC 超时再回退)。
+// 实测结论 (cloudflared 2026.10.3 源码 parseSingleOriginService + Hostinger 两轮实测):
+// 快速隧道没有任何 CLI 写法能让源站走 Unix socket —— --url 分支优先于 --unix-socket
+// (两者同给时 --unix-socket 被忽略, 仍拨 TCP 8001); --url unix:///... 的 scheme 不是
+// http/https/ws/wss, 会落入 TCPOverWS 按 TCP 拨号; --unix-socket 单独给会被快速隧道
+// 门控拒绝 ("need to explicitly pass the --url flag"); config ingress 无 tunnel ID
+// 也被拒。唯一可行路线是命名隧道 (本地管理 TunnelSecret 凭据) + config ingress
+// `service: unix:<XRAY_SOCK>` (validateIngress 对 unix: 前缀直接生成 unixSocketPath)。
 function buildCloudflaredArgs() {
   if (ARGO_AUTH.match(/^[A-Z0-9a-z=]{120,}$/)) {
-    // token 隧道的 ingress 在 Cloudflare 后台配置; HOSTINGER_MODE 下需在后台把源站设为 unix socket
+    // token (远程管理) 隧道的 ingress 在 Cloudflare 后台/API 配置, 本地 config 不生效;
+    // HOSTINGER_MODE 下必须在后台把该 hostname 的 service 设为 unix:<XRAY_SOCK>
+    if (HOSTINGER_MODE) alwaysLog(`[hostinger] token tunnel: set the public hostname service to unix:${XRAY_SOCK} in Cloudflare (dashboard/API), local ingress config is ignored for remotely-managed tunnels`);
     return `tunnel --edge-ip-version auto --no-autoupdate --protocol ${HOSTINGER_MODE ? 'http2' : 'auto'} run --token ${ARGO_AUTH}`;
   } else if (ARGO_AUTH.match(/TunnelSecret/)) {
-    return `tunnel --edge-ip-version auto --config "${path.resolve(FILE_PATH, 'tunnel.yml')}" run`;
+    // 本地管理命名隧道: ingress 由 argoType() 生成的 tunnel.yml 提供 (门控下 service 为 unix socket)
+    return HOSTINGER_MODE
+      ? `tunnel --edge-ip-version auto --no-autoupdate --logfile "${path.resolve(bootLogPath)}" --loglevel info --config "${path.resolve(FILE_PATH, 'tunnel.yml')}" run`
+      : `tunnel --edge-ip-version auto --config "${path.resolve(FILE_PATH, 'tunnel.yml')}" run`;
   } else if (HOSTINGER_MODE) {
-    // 不能用 --url unix:<path>: cloudflared 会给无 scheme 的值补 http:// 前缀, 把 unix 当主机名解析
-    // (实测 originService=http://unix:/... + lookup unix 失败)。正确写法是 --unix-socket 标志
-    // ("Path to unix socket to use instead of --url"), 快速隧道门控仍要求显式 --url, 故两者同给:
-    // --url 只满足门控, 源站实际走 --unix-socket。
-    return `tunnel --edge-ip-version auto --no-autoupdate --protocol http2 --logfile "${path.resolve(bootLogPath)}" --loglevel info --url http://localhost:${ARGO_PORT} --unix-socket ${XRAY_SOCK}`;
+    // 无命名隧道凭据时快速隧道在该沙箱必然 502 (loopback TCP 被隔离, xray 只听 unix socket),
+    // 仍启动以保留日志可见性, 但明确提示必须配置命名隧道; 不再传被忽略的 --unix-socket。
+    alwaysLog('[hostinger] WARNING: quick tunnel cannot reach the unix-socket origin on this sandbox (cloudflared CLI has no working unix origin form for quick tunnels). Set ARGO_AUTH (TunnelSecret JSON) + ARGO_DOMAIN for a named tunnel; see tunnel.yml ingress unix service.');
+    return `tunnel --edge-ip-version auto --no-autoupdate --protocol http2 --logfile "${path.resolve(bootLogPath)}" --loglevel info --url http://localhost:${ARGO_PORT}`;
   } else {
     return `tunnel --edge-ip-version auto --no-autoupdate --protocol auto --logfile "${path.resolve(bootLogPath)}" --loglevel info --url http://localhost:${ARGO_PORT}`;
   }
@@ -634,9 +645,15 @@ function argoType() {
 
   if (ARGO_AUTH.includes('TunnelSecret')) {
     fs.writeFileSync(path.join(FILE_PATH, 'tunnel.json'), ARGO_AUTH);
+    // HOSTINGER_MODE: 用 JSON 解析取 TunnelID (split('"')[11] 对字段顺序敏感), 凭据路径用绝对路径避免 CWD 歧义
+    let tunnelId = ARGO_AUTH.split('"')[11];
+    if (HOSTINGER_MODE) {
+      try { tunnelId = JSON.parse(ARGO_AUTH).TunnelID || tunnelId; } catch (e) { /* 回退 split 结果 */ }
+    }
+    const credentialsFile = HOSTINGER_MODE ? path.resolve(FILE_PATH, 'tunnel.json') : path.join(FILE_PATH, 'tunnel.json');
     const tunnelYaml = `
-  tunnel: ${ARGO_AUTH.split('"')[11]}
-  credentials-file: ${path.join(FILE_PATH, 'tunnel.json')}
+  tunnel: ${tunnelId}
+  credentials-file: ${credentialsFile}
   protocol: http2
   
   ingress:
@@ -647,6 +664,7 @@ function argoType() {
     - service: http_status:404
   `;
     fs.writeFileSync(path.join(FILE_PATH, 'tunnel.yml'), tunnelYaml);
+    if (HOSTINGER_MODE) alwaysLog(`[hostinger] named tunnel ingress: ${ARGO_DOMAIN} -> unix:${XRAY_SOCK} (tunnel ${tunnelId})`);
   } else {
     console.log(`Using token connect to tunnel, please set ${ARGO_PORT} in clouudflare`);
   }
@@ -1032,8 +1050,9 @@ server.listen(PORT, () => alwaysLog(`http server is running on ${PORT}!`));
 let lastExternalHost = process.env.HOSTINGER_SITE_DOMAIN || '';
 let keepAliveFailures = 0;
 function hostingerKeepAlive() {
-  const targets = [`http://127.0.0.1:${PORT}/${SUB_PATH}`];
-  if (lastExternalHost) targets.push(`https://${lastExternalHost}/${SUB_PATH}`);
+  // 已学到外部域名时只走公网请求: Hostinger 上同进程 loopback 自请求也被拒 (ECONNREFUSED),
+  // loopback 尝试只会产生无意义失败日志; 未学到外部域名时保留 loopback 尝试兜底。
+  const targets = lastExternalHost ? [`https://${lastExternalHost}/${SUB_PATH}`] : [`http://127.0.0.1:${PORT}/${SUB_PATH}`];
   targets.forEach((target) => {
     try {
       const lib = target.startsWith('https:') ? require('https') : http;

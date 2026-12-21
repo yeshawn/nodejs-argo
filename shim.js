@@ -185,6 +185,43 @@ function probeTunnelWs(domain) {
   });
 }
 async function checkTunnelHealthHostinger(bot) {
+  // 命名隧道 (ARGO_DOMAIN 已配置): boot.log 里没有 trycloudflare 域名, 直接探测固定域名,
+  // 订阅已由 index.js 按固定域名生成, 不走域名变化回调。
+  const namedDomain = String(process.env.ARGO_DOMAIN || '').trim();
+  if (namedDomain) {
+    if (namedDomain !== lastTunnelDomain) {
+      lastTunnelDomain = namedDomain;
+      tunnelDomainSeenAt = Date.now();
+      tunnelBadChecks = 0;
+      shimLog('[shim] tunnel health: named tunnel domain is ' + namedDomain);
+      return;
+    }
+    if (Date.now() - tunnelDomainSeenAt < 60000) {
+      shimLog('[shim] tunnel health: grace period after named tunnel start, skipping probe');
+      return;
+    }
+    if (tunnelProbeInFlight) {
+      shimLog('[shim] tunnel health: previous probe still in flight, skipping');
+      return;
+    }
+    tunnelProbeInFlight = true;
+    let probe;
+    try { probe = await probeTunnelWs(namedDomain); } finally { tunnelProbeInFlight = false; }
+    if (probe.ok) {
+      tunnelBadChecks = 0;
+      shimLog('[shim] tunnel health: external ws probe ok (' + probe.why + ')');
+      return;
+    }
+    tunnelBadChecks++;
+    shimLog('[shim] tunnel health: external ws probe failed: ' + probe.why + ' (bad check ' + tunnelBadChecks + '/3)');
+    if (tunnelBadChecks >= 3) {
+      tunnelBadChecks = 0;
+      shimLog('[shim] tunnel unreachable from outside, killing stuck cloudflared so it restarts');
+      try { bot.kill('SIGTERM'); } catch (e) {}
+      setTimeout(() => { try { if (bot.exitCode === null && !bot.signalCode) bot.kill('SIGKILL'); } catch (e) {} }, 5000);
+    }
+    return;
+  }
   const domain = readTunnelDomain();
   if (domain && domain !== lastTunnelDomain) {
     lastTunnelDomain = domain;
