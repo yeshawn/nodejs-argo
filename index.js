@@ -34,6 +34,13 @@ const SHOW_LOG = !['false', 'disable', 'no'].includes((process.env.SHOW_LOG || '
 const HOSTINGER_MODE = ['1', 'true', 'yes'].includes((process.env.HOSTINGER_MODE || '').toLowerCase()); // Hostinger Free 沙箱适配: 进程间 loopback TCP 被隔离时启用 Unix socket 源站 + 外部隧道健康检查, 默认关闭
 const DIRECT_WS = ['1', 'true', 'yes'].includes((process.env.DIRECT_WS || '').toLowerCase()); // DIRECT_WS 模式: 不用 cloudflared, Node 自身做 WS 入口代理到 xray 8001, 适配有公网 HTTPS 反代但出口封 7844 的平台 (如 Bot-Hosting), 默认关闭
 const DIRECT_DOMAIN = (process.env.DIRECT_DOMAIN || '').trim(); // DIRECT_WS 下节点 address/sni/host 用的公网域名 (平台 apps 域名); 留空则从入站请求 Host 头学习
+const HOSTINGER_SITE_DOMAIN = (process.env.HOSTINGER_SITE_DOMAIN || '').trim(); // Hostinger 站点公网域名 (平台前置代理入口, 如 ingenious-coral-parrot-91.hostingersite.com); 自保活与 HOSTINGER_DIRECT 订阅生成用它
+// 第六轮 HOSTINGER_DIRECT: Hostinger 沙箱 UDP 出站被系统禁止 (QUIC 不可达), cloudflared 回退
+// http2 后又撞上游 bug (http2 边缘下 WS 请求 URL.Host 为空, unix 源站恒报 no Host in request
+// URL), cloudflared 路线在该沙箱无解。改走站点域名直连: 平台前置代理 (站点域名 443) 把请求
+// 转给 Node TCP 3000, Node 按路径把 WS 升级转发到 xray 的 UDS 协议入站, 完全不用 cloudflared。
+// 需与 HOSTINGER_MODE 同开 (xray UDS 入站形态); DIRECT_WS 同开时 DIRECT_WS 优先 (TCP 8001)。
+const HOSTINGER_DIRECT = HOSTINGER_MODE && !DIRECT_WS && ['1', 'true', 'yes'].includes((process.env.HOSTINGER_DIRECT || '').toLowerCase());
 // DIRECT_WS 与 HOSTINGER_MODE 同时开启时 DIRECT_WS 优先: xray 走 TCP 8001 入站 (WS 代理目标), 不走 UDS 入站
 const USE_HOSTINGER_XRAY = HOSTINGER_MODE && !DIRECT_WS;
 
@@ -577,10 +584,13 @@ uuid: ${UUID}`;
     console.error(`web running error: ${error}`);
   }
 
-  // 运行cloudflared (DIRECT_WS 下完全不用 cloudflared: 平台出口封 7844 时隧道无法注册,
-  // Node 自身做 WS 入口代理, 省内存且无域名 churn)
+  // 运行cloudflared (DIRECT_WS / HOSTINGER_DIRECT 下完全不用 cloudflared: 平台出口封 7844
+  // 或沙箱 UDP 禁令 + cloudflared unix 源站 WS 上游 bug 时隧道无法用, Node 自身做 WS 入口
+  // 代理, 省内存且无域名 churn)
   if (DIRECT_WS) {
     alwaysLog('[direct] cloudflared skipped (DIRECT_WS mode)');
+  } else if (HOSTINGER_DIRECT) {
+    alwaysLog('[hostinger-direct] cloudflared skipped (HOSTINGER_DIRECT mode)');
   } else if (fs.existsSync(botPath)) {
     const args = buildCloudflaredArgs();
 
@@ -634,8 +644,8 @@ function getFilesForArchitecture(architecture) {
   const backupUrl = architecture === 'arm' ? 'https://arm64.ssss.nyc.mn' : 'https://amd64.ssss.nyc.mn';
   const baseFiles = [
     { fileName: webPath, fileUrls: [`${baseUrl}/web`, `${backupUrl}/web`] },
-    // DIRECT_WS 不用 cloudflared, 不下载 bot 二进制 (省启动时间与磁盘)
-    ...(DIRECT_WS ? [] : [{ fileName: botPath, fileUrls: [`${baseUrl}/bot`, `${backupUrl}/bot`] }])
+    // DIRECT_WS / HOSTINGER_DIRECT 不用 cloudflared, 不下载 bot 二进制 (省启动时间与磁盘)
+    ...((DIRECT_WS || HOSTINGER_DIRECT) ? [] : [{ fileName: botPath, fileUrls: [`${baseUrl}/bot`, `${backupUrl}/bot`] }])
   ];
 
   if (NEZHA_SERVER && NEZHA_KEY) {
@@ -659,6 +669,10 @@ function getFilesForArchitecture(architecture) {
 function argoType() {
   if (DIRECT_WS) {
     console.log('[direct] DIRECT_WS mode: skipping tunnel config (no cloudflared)');
+    return;
+  }
+  if (HOSTINGER_DIRECT) {
+    console.log('[hostinger-direct] HOSTINGER_DIRECT mode: skipping tunnel config (no cloudflared)');
     return;
   }
   if (!ARGO_AUTH || !ARGO_DOMAIN) {
@@ -751,6 +765,20 @@ async function ensureDirectLinks(host) {
   await generateLinks(domain);
 }
 
+// HOSTINGER_DIRECT: 当前生效的站点域名 (HOSTINGER_SITE_DOMAIN 优先; 未设时从入站 Host 头学习)
+let hostingerDirectDomain = HOSTINGER_SITE_DOMAIN;
+let hostingerDirectLinksGenerated = false;
+async function ensureHostingerDirectLinks(host) {
+  if (!HOSTINGER_DIRECT) return;
+  const domain = (HOSTINGER_SITE_DOMAIN || host || '').trim();
+  if (!domain) return;
+  if (hostingerDirectLinksGenerated && domain === hostingerDirectDomain) return;
+  hostingerDirectDomain = domain;
+  hostingerDirectLinksGenerated = true;
+  alwaysLog(`[hostinger-direct] generating sub for site domain: ${domain}${HOSTINGER_SITE_DOMAIN ? '' : ' (learned from Host header; set HOSTINGER_SITE_DOMAIN explicitly to pin it)'}`);
+  await generateLinks(domain);
+}
+
 // 获取临时隧道domain
 async function extractDomains() {
   let argoDomain;
@@ -761,6 +789,16 @@ async function extractDomains() {
       await ensureDirectLinks(DIRECT_DOMAIN);
     } else {
       alwaysLog('[direct] DIRECT_DOMAIN not set; sub will be generated from the first inbound Host header (set DIRECT_DOMAIN explicitly to pin it)');
+    }
+    return;
+  }
+
+  if (HOSTINGER_DIRECT) {
+    // 无隧道: 域名即 Hostinger 站点域名; HOSTINGER_SITE_DOMAIN 未设时等首个入站请求带来 Host 头再生成
+    if (HOSTINGER_SITE_DOMAIN) {
+      await ensureHostingerDirectLinks(HOSTINGER_SITE_DOMAIN);
+    } else {
+      alwaysLog('[hostinger-direct] HOSTINGER_SITE_DOMAIN not set; sub will be generated from the first inbound Host header (set HOSTINGER_SITE_DOMAIN explicitly to pin it)');
     }
     return;
   }
@@ -873,10 +911,12 @@ async function generateLinks(argoDomain) {
 
   return new Promise((resolve) => {
     setTimeout(() => {
-      // DIRECT_WS: 节点直连平台公网域名 443 (平台反代终止 TLS 后把 WS 升级转给 Node),
-      // address/sni/host 均为 DIRECT_DOMAIN (argoDomain 入参即该域名), 不经 CFIP 优选
-      const nodeAddr = DIRECT_WS ? argoDomain : CFIP;
-      const nodePort = DIRECT_WS ? 443 : CFPORT;
+      // DIRECT_WS / HOSTINGER_DIRECT: 节点直连平台公网域名 443 (平台反代终止 TLS 后把
+      // WS 升级转给 Node), address/sni/host 均为该域名 (argoDomain 入参即该域名),
+      // 不经 CFIP 优选
+      const directStyle = DIRECT_WS || HOSTINGER_DIRECT;
+      const nodeAddr = directStyle ? argoDomain : CFIP;
+      const nodePort = directStyle ? 443 : CFPORT;
       const VMESS = { v: '2', ps: `${nodeName}`, add: nodeAddr, port: nodePort, id: UUID, aid: '0', scy: 'auto', net: 'ws', type: 'none', host: argoDomain, path: '/vmess-argo?ed=2560', tls: 'tls', sni: argoDomain, alpn: '', fp: 'firefox' };
       let subTxt = `
 vless://${UUID}@${nodeAddr}:${nodePort}?encryption=none&security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=%2Fvless-argo%3Fed%3D2560#${nodeName}
@@ -1084,6 +1124,8 @@ startserver().catch(error => {
   if (HOSTINGER_MODE) { try { const h = String(req.headers.host || '').split(':')[0]; if (h && h !== '127.0.0.1' && h !== 'localhost') lastExternalHost = h; } catch (e) {} }
   // DIRECT_WS: DIRECT_DOMAIN 未设时从入站 Host 头学习直连域名并生成订阅 (fire-and-forget, 不阻塞响应)
   if (DIRECT_WS && !DIRECT_DOMAIN) { try { const h = String(req.headers.host || '').split(':')[0]; if (h) ensureDirectLinks(h).catch(() => {}); } catch (e) {} }
+  // HOSTINGER_DIRECT: HOSTINGER_SITE_DOMAIN 未设时从入站 Host 头学习站点域名并生成订阅 (fire-and-forget, 不阻塞响应)
+  if (HOSTINGER_DIRECT && !HOSTINGER_SITE_DOMAIN) { try { const h = String(req.headers.host || '').split(':')[0]; if (h && h !== '127.0.0.1' && h !== 'localhost') ensureHostingerDirectLinks(h).catch(() => {}); } catch (e) {} }
   const urlPath = req.url.split('?')[0];
 
   // 订阅路由
@@ -1123,13 +1165,17 @@ startserver().catch(error => {
 };
 const server = http.createServer(requestHandler);
 
-// DIRECT_WS: Node 自身做 WS 入口代理。平台反代 (apps 域名 443) 终止 TLS 后把
-// WS 升级请求转给本服务; 这里按路径把升级请求原样转发到 xray 的 8001 主入站
-// (xray fallback 按 path 分发到 3002/3003/3004), 双向 pipe 原始字节流。
-// 用 rawHeaders 重建请求行与头, 保证 Sec-WebSocket-Protocol 早期数据 (ed=2560)
-// 与 Sec-WebSocket-Key 等头逐字透传。非三条协议路径的 upgrade 一律 400 拒绝。
+// DIRECT_WS / HOSTINGER_DIRECT: Node 自身做 WS 入口代理。平台反代 (公网域名 443)
+// 终止 TLS 后把 WS 升级请求转给本服务; 这里按路径把升级请求原样转发给 xray:
+// DIRECT_WS 转发到 8001 主入站 (xray fallback 按 path 分发到 3002/3003/3004);
+// HOSTINGER_DIRECT 按路径直连对应协议的 UDS 入站 (沙箱跨进程 loopback TCP 被隔离,
+// xray 只听 unix socket), 路径分发由这里完成, 不再经过 xray fallback 首包窥探。
+// 双向 pipe 原始字节流。用 rawHeaders 重建请求行与头, 保证
+// Sec-WebSocket-Protocol 早期数据 (ed=2560) 与 Sec-WebSocket-Key 等头逐字透传。
+// 非三条协议路径的 upgrade 一律 400 拒绝。
 const DIRECT_WS_PATHS = ['/vless-argo', '/vmess-argo', '/trojan-argo'];
-if (DIRECT_WS) {
+const HOSTINGER_DIRECT_SOCK_BY_PATH = { '/vless-argo': VLESS_WS_SOCK, '/vmess-argo': VMESS_WS_SOCK, '/trojan-argo': TROJAN_WS_SOCK };
+if (DIRECT_WS || HOSTINGER_DIRECT) {
   const net = require('net');
   const xrayPort = Number(ARGO_PORT) || 8001;
   server.on('upgrade', (req, socket, head) => {
@@ -1140,7 +1186,9 @@ if (DIRECT_WS) {
       try { socket.destroy(); } catch (e) { /* 忽略 */ }
       return;
     }
-    const upstream = net.connect({ host: '127.0.0.1', port: xrayPort });
+    const upstream = HOSTINGER_DIRECT
+      ? net.connect({ path: HOSTINGER_DIRECT_SOCK_BY_PATH[urlPath] })
+      : net.connect({ host: '127.0.0.1', port: xrayPort });
     let upstreamReady = false;
     const killBoth = () => { try { socket.destroy(); } catch (e) { /* 忽略 */ } try { upstream.destroy(); } catch (e) { /* 忽略 */ } };
     upstream.setTimeout(5000, () => { if (!upstreamReady) killBoth(); });
@@ -1162,7 +1210,11 @@ if (DIRECT_WS) {
       } catch (e) { killBoth(); }
     });
   });
-  alwaysLog(`[direct] DIRECT_WS mode: ws proxy on ${DIRECT_WS_PATHS.join(',')} -> 127.0.0.1:${xrayPort}, domain=${DIRECT_DOMAIN || '(from Host header)'}`);
+  if (HOSTINGER_DIRECT) {
+    alwaysLog(`[hostinger-direct] ws proxy on ${DIRECT_WS_PATHS.join(',')} -> unix sockets (${VLESS_WS_SOCK}, ${VMESS_WS_SOCK}, ${TROJAN_WS_SOCK}), domain=${HOSTINGER_SITE_DOMAIN || '(from Host header)'}`);
+  } else {
+    alwaysLog(`[direct] DIRECT_WS mode: ws proxy on ${DIRECT_WS_PATHS.join(',')} -> 127.0.0.1:${xrayPort}, domain=${DIRECT_DOMAIN || '(from Host header)'}`);
+  }
 }
 
 server.listen(PORT, () => alwaysLog(`http server is running on ${PORT}!`));
@@ -1205,7 +1257,7 @@ if (USE_HOSTINGER_XRAY) {
 // 每约 120 秒给自身 HTTP 服务发一次请求防空闲退出。优先同进程 loopback (不经沙箱跨进程隔离,
 // 且 lsnode 统计的是本进程 HTTP 服务收到的请求); 若已知站点外部域名, 额外经公网域名请求一次,
 // 保证请求以真实入站形态到达。保活失败只节流打一行日志, 不崩溃不刷屏。
-let lastExternalHost = process.env.HOSTINGER_SITE_DOMAIN || '';
+let lastExternalHost = HOSTINGER_SITE_DOMAIN;
 let keepAliveFailures = 0;
 function hostingerKeepAlive() {
   // 已学到外部域名时只走公网请求: Hostinger 上同进程 loopback 自请求也被拒 (ECONNREFUSED),
