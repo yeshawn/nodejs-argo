@@ -917,13 +917,18 @@ async function generateLinks(argoDomain) {
       const directStyle = DIRECT_WS || HOSTINGER_DIRECT;
       const nodeAddr = directStyle ? argoDomain : CFIP;
       const nodePort = directStyle ? 443 : CFPORT;
-      const VMESS = { v: '2', ps: `${nodeName}`, add: nodeAddr, port: nodePort, id: UUID, aid: '0', scy: 'auto', net: 'ws', type: 'none', host: argoDomain, path: '/vmess-argo?ed=2560', tls: 'tls', sni: argoDomain, alpn: '', fp: 'firefox' };
+      // 第七轮: Hostinger 前置代理对 Sec-WebSocket-Protocol 早期数据头处理有问题
+      // (2026-12-22 实测: 带 ?ed=2560 连通但无流量, 去掉 ed 立即通, 单流 1.94 MB/s),
+      // 故 HOSTINGER_DIRECT 订阅 path 不带 ed; 其余模式 (默认/HOSTINGER_MODE/DIRECT_WS) 不变
+      const edSuffix = HOSTINGER_DIRECT ? '' : '?ed=2560';
+      const edSuffixEncoded = HOSTINGER_DIRECT ? '' : '%3Fed%3D2560';
+      const VMESS = { v: '2', ps: `${nodeName}`, add: nodeAddr, port: nodePort, id: UUID, aid: '0', scy: 'auto', net: 'ws', type: 'none', host: argoDomain, path: `/vmess-argo${edSuffix}`, tls: 'tls', sni: argoDomain, alpn: '', fp: 'firefox' };
       let subTxt = `
-vless://${UUID}@${nodeAddr}:${nodePort}?encryption=none&security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=%2Fvless-argo%3Fed%3D2560#${nodeName}
+vless://${UUID}@${nodeAddr}:${nodePort}?encryption=none&security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=%2Fvless-argo${edSuffixEncoded}#${nodeName}
 
 vmess://${Buffer.from(JSON.stringify(VMESS)).toString('base64')}
 
-trojan://${UUID}@${nodeAddr}:${nodePort}?security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=%2Ftrojan-argo%3Fed%3D2560#${nodeName}
+trojan://${UUID}@${nodeAddr}:${nodePort}?security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=%2Ftrojan-argo${edSuffixEncoded}#${nodeName}
     `;
 
       // HY2_PORT是有效端口号时生成hysteria2节点
